@@ -104,18 +104,16 @@ export default function TradingJournal() {
   const [toast, setToast] = useState(null);
 
   useEffect(() => {
-    (async () => {
-      try {
-        const r = await window.storage.get(STORAGE_KEY);
-        if (r) setData(JSON.parse(r.value));
-      } catch (e) { /* no data yet */ }
-      setLoading(false);
-    })();
+    try {
+      const stored = localStorage.getItem(STORAGE_KEY);
+      if (stored) setData(JSON.parse(stored));
+    } catch (e) { /* no data yet */ }
+    setLoading(false);
   }, []);
 
-  const persist = async (next) => {
+  const persist = (next) => {
     setData(next);
-    try { await window.storage.set(STORAGE_KEY, JSON.stringify(next)); }
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(next)); }
     catch (e) { console.error(e); }
   };
 
@@ -730,11 +728,9 @@ function AddTab({ onAdd, brokerOffset }) {
     <div className="space-y-4">
       <div className="flex flex-wrap gap-2">
         <ModeBtn active={mode === 'manual'} onClick={() => setMode('manual')} icon={Pencil} label="Carga manual" />
-        <ModeBtn active={mode === 'image'} onClick={() => setMode('image')} icon={ImageIcon} label="Desde imagen de MT5" />
         <ModeBtn active={mode === 'excel'} onClick={() => setMode('excel')} icon={FileSpreadsheet} label="Desde Excel / CSV" />
       </div>
       {mode === 'manual' && <ManualForm onAdd={onAdd} brokerOffset={brokerOffset} />}
-      {mode === 'image' && <ImageExtractor onAdd={onAdd} brokerOffset={brokerOffset} />}
       {mode === 'excel' && <ExcelImporter onAdd={onAdd} brokerOffset={brokerOffset} />}
     </div>
   );
