@@ -1,46 +1,57 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import * as XLSX from 'xlsx';
 import {
-  LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid,
+  BarChart, Bar, XAxis, YAxis, CartesianGrid,
   Tooltip, ResponsiveContainer, AreaChart, Area, Cell
 } from 'recharts';
 import {
-  TrendingUp, TrendingDown, DollarSign, Percent, Calendar as CalendarIcon,
-  Plus, Image as ImageIcon, Upload, Trash2, LayoutDashboard, List,
-  ChevronLeft, ChevronRight, X, Loader2, Sparkles, Target, Activity,
+  TrendingUp, Calendar as CalendarIcon,
+  Plus, Trash2, LayoutDashboard, List,
+  ChevronLeft, ChevronRight, X, Loader2, Target, Activity,
   ArrowUpRight, ArrowDownRight, Wallet, Award, AlertCircle, CheckCircle2,
   Pencil, Save, FileText, Clock, Globe, Sun, Moon,
   FileSpreadsheet, Download
 } from 'lucide-react';
 
-const STORAGE_KEY = 'forex-journal-v1';
+const STORAGE_KEY = 'forex-journal-v2';
+const LEGACY_STORAGE_KEY = 'forex-journal-v1';
 
 const DEFAULT_DATA = {
   trades: [],
-  settings: { initialCapital: 10000, currency: 'USD', brokerOffset: 0 }
+  settings: { currency: 'USD', defaultTimezone: 0 }
 };
 
+// Default account value applied to legacy trades (migrated from v1) that don't have one.
+const DEFAULT_ACCOUNT_VALUE = 10000;
+
 // ---------- timezone helpers ----------
-// Broker time (as shown in MT5) <-> stored UTC ISO.
-// User-local display is handled by the browser's own timezone via toLocaleString.
+// Each trade is loaded in a specific timezone (chosen at entry), stored internally in UTC,
+// and displayed in the user's local timezone (browser default).
 const pad2 = (n) => String(n).padStart(2, '0');
 
-// Convert a "broker local" datetime-local string ("YYYY-MM-DDTHH:MM")
-// to a true UTC ISO string, given the broker's GMT offset in hours.
-const brokerLocalToUTC = (localStr, brokerOffset = 0) => {
+// Convert a local datetime-local string ("YYYY-MM-DDTHH:MM") to UTC ISO,
+// given the timezone offset (in hours) that the string was entered in.
+const tzLocalToUTC = (localStr, tzOffset = 0) => {
   if (!localStr) return null;
   const [datePart, timePart = '00:00'] = localStr.split('T');
   const [y, mo, d] = datePart.split('-').map(Number);
   const [h, mi] = timePart.split(':').map(Number);
-  const ms = Date.UTC(y, mo - 1, d, h, mi, 0) - brokerOffset * 3600 * 1000;
+  const ms = Date.UTC(y, mo - 1, d, h, mi, 0) - tzOffset * 3600 * 1000;
   return new Date(ms).toISOString();
 };
 
-// Convert stored UTC ISO -> "YYYY-MM-DDTHH:MM" in broker local time,
-// suitable as the value of a <input type="datetime-local"> field.
-const utcToBrokerLocalInput = (iso, brokerOffset = 0) => {
+// Convert a UTC ISO to a "YYYY-MM-DDTHH:MM" string in the given timezone,
+// suitable for <input type="datetime-local">.
+const utcToTzLocalInput = (iso, tzOffset = 0) => {
   if (!iso) return '';
-  const ms = new Date(iso).getTime() + brokerOffset * 3600 * 1000;
+  const ms = new Date(iso).getTime() + tzOffset * 3600 * 1000;
+  const d = new Date(ms);
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}T${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
+};
+
+// "Now" as a datetime-local string in the given timezone.
+const nowTzLocalInput = (tzOffset = 0) => {
+  const ms = Date.now() + tzOffset * 3600 * 1000;
   const d = new Date(ms);
   return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}T${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
 };
@@ -50,6 +61,18 @@ const offsetLabel = (n) => {
   if (v === 0) return 'GMT';
   return 'GMT' + (v > 0 ? '+' : '') + v;
 };
+
+// Curated list of timezone presets shown in selectors.
+const TZ_PRESETS = [
+  { v: -5, l: 'GMT-5 · Este EEUU / NY' },
+  { v: -3, l: 'GMT-3 · Argentina / BR' },
+  { v:  0, l: 'GMT · UTC / Londres' },
+  { v:  1, l: 'GMT+1 · Europa Central' },
+  { v:  2, l: 'GMT+2 · EET invierno' },
+  { v:  3, l: 'GMT+3 · EET verano (Pepperstone, IC Markets)' },
+  { v:  4, l: 'GMT+4 · Dubái' },
+  { v:  8, l: 'GMT+8 · Asia (HK, SG)' },
+];
 
 // Format a hold duration (ms) as "Xh Ym" / "Xd Yh" / "Zm".
 const fmtHold = (ms) => {
@@ -74,6 +97,13 @@ const fmtMoney = (n, cur = 'USD') => {
   return (v < 0 ? '-' : '') + '$' + Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 };
 const fmtPct = (n) => (n >= 0 ? '+' : '') + (Number(n) || 0).toFixed(2) + '%';
+// Compact % without sign for tight cells (e.g. calendar tiles).
+const fmtPctCompact = (n) => {
+  const v = Number(n) || 0;
+  const abs = Math.abs(v);
+  const dp = abs >= 10 ? 1 : 2;
+  return (v >= 0 ? '+' : '−') + abs.toFixed(dp) + '%';
+};
 const fmtDate = (iso) => {
   if (!iso) return '—';
   const d = new Date(iso);
@@ -96,6 +126,15 @@ const monthKey = (iso) => {
 };
 const uid = () => Math.random().toString(36).slice(2, 11) + Date.now().toString(36).slice(-4);
 
+// Read tz from a trade, falling back to a default. Lets older trades that don't carry
+// their own tz still round-trip predictably.
+const tradeTz = (t, fallback = 0) => {
+  const v = t?.tz;
+  if (v === undefined || v === null || v === '') return Number(fallback) || 0;
+  return Number(v) || 0;
+};
+const tradeAccountValue = (t) => Number(t?.accountValue) || DEFAULT_ACCOUNT_VALUE;
+
 // ---------- main ----------
 export default function TradingJournal() {
   const [data, setData] = useState(DEFAULT_DATA);
@@ -106,8 +145,39 @@ export default function TradingJournal() {
   useEffect(() => {
     try {
       const stored = localStorage.getItem(STORAGE_KEY);
-      if (stored) setData(JSON.parse(stored));
-    } catch (e) { /* no data yet */ }
+      if (stored) {
+        const parsed = JSON.parse(stored);
+        // Make sure settings have all current keys (forward-compatible defaults).
+        setData({
+          trades: parsed.trades || [],
+          settings: {
+            currency: parsed.settings?.currency || 'USD',
+            defaultTimezone: Number(parsed.settings?.defaultTimezone) || 0,
+          }
+        });
+      } else {
+        // Migrate from v1 if present
+        const legacy = localStorage.getItem(LEGACY_STORAGE_KEY);
+        if (legacy) {
+          const parsed = JSON.parse(legacy);
+          const fallbackValue = Number(parsed.settings?.initialCapital) || DEFAULT_ACCOUNT_VALUE;
+          const legacyTz = Number(parsed.settings?.brokerOffset) || 0;
+          const migrated = {
+            trades: (parsed.trades || []).map(t => ({
+              ...t,
+              accountValue: Number(t.accountValue) || fallbackValue,
+              tz: t.tz === undefined ? legacyTz : Number(t.tz) || 0,
+            })),
+            settings: {
+              currency: parsed.settings?.currency || 'USD',
+              defaultTimezone: legacyTz,
+            }
+          };
+          setData(migrated);
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(migrated));
+        }
+      }
+    } catch (e) { console.error(e); }
     setLoading(false);
   }, []);
 
@@ -157,8 +227,8 @@ export default function TradingJournal() {
           ) : (
             <>
               {tab === 'dashboard' && <Dashboard data={data} />}
-              {tab === 'trades' && <TradesList data={data} onDelete={deleteTrade} onUpdate={updateTrade} brokerOffset={data.settings.brokerOffset} />}
-              {tab === 'add' && <AddTab onAdd={addTrades} brokerOffset={data.settings.brokerOffset} />}
+              {tab === 'trades' && <TradesList data={data} onDelete={deleteTrade} onUpdate={updateTrade} defaultTimezone={data.settings.defaultTimezone} />}
+              {tab === 'add' && <AddTab onAdd={addTrades} defaultTimezone={data.settings.defaultTimezone} />}
               {tab === 'calendar' && <CalendarView data={data} />}
               {tab === 'settings' && <Settings data={data} onUpdate={updateSettings} onClear={clearAll} />}
             </>
@@ -242,33 +312,46 @@ function Header({ tab, setTab }) {
 }
 
 // ---------- Metrics calc ----------
+// Each trade carries its own accountValue (the capital of the account at the time of the trade).
+// The per-trade return (%) is pnl / accountValue * 100. Aggregated metrics sum these %s,
+// which behaves intuitively when operating on accounts of very different sizes.
+const pctOf = (t) => {
+  const av = tradeAccountValue(t);
+  return av > 0 ? (Number(t.pnl) || 0) / av * 100 : 0;
+};
+
 function computeMetrics(trades, settings) {
-  const initialCapital = Number(settings.initialCapital) || 10000;
   const sorted = [...trades].sort((a, b) => new Date(a.closeDate) - new Date(b.closeDate));
   const totalPnl = sorted.reduce((s, t) => s + (Number(t.pnl) || 0), 0);
+  const totalPct = sorted.reduce((s, t) => s + pctOf(t), 0);
   const wins = sorted.filter(t => Number(t.pnl) > 0);
   const losses = sorted.filter(t => Number(t.pnl) < 0);
   const winRate = sorted.length ? (wins.length / sorted.length) * 100 : 0;
   const grossProfit = wins.reduce((s, t) => s + Number(t.pnl), 0);
   const grossLoss = Math.abs(losses.reduce((s, t) => s + Number(t.pnl), 0));
+  const grossProfitPct = wins.reduce((s, t) => s + pctOf(t), 0);
+  const grossLossPct = Math.abs(losses.reduce((s, t) => s + pctOf(t), 0));
   const profitFactor = grossLoss ? grossProfit / grossLoss : (grossProfit > 0 ? Infinity : 0);
+  const avgWinPct = wins.length ? grossProfitPct / wins.length : 0;
+  const avgLossPct = losses.length ? -grossLossPct / losses.length : 0;
   const avgWin = wins.length ? grossProfit / wins.length : 0;
   const avgLoss = losses.length ? -grossLoss / losses.length : 0;
   const expectancy = sorted.length ? totalPnl / sorted.length : 0;
-  const growth = (totalPnl / initialCapital) * 100;
+  const expectancyPct = sorted.length ? totalPct / sorted.length : 0;
 
-  // equity curve
-  let eq = initialCapital;
+  // Cumulative % curve (replaces the old equity-in-dollars curve)
+  let acc = 0;
   const equity = sorted.map(t => {
-    eq += Number(t.pnl) || 0;
-    return { date: t.closeDate, pnl: Number(t.pnl), equity: eq, pair: t.pair };
+    const p = pctOf(t);
+    acc += p;
+    return { date: t.closeDate, pnl: Number(t.pnl) || 0, pct: p, cumPct: acc, pair: t.pair, accountValue: tradeAccountValue(t) };
   });
 
-  // drawdown
-  let peak = initialCapital, maxDd = 0;
+  // Drawdown on cumulative % curve
+  let peak = 0, maxDd = 0;
   equity.forEach(p => {
-    if (p.equity > peak) peak = p.equity;
-    const dd = ((peak - p.equity) / peak) * 100;
+    if (p.cumPct > peak) peak = p.cumPct;
+    const dd = peak - p.cumPct;
     if (dd > maxDd) maxDd = dd;
   });
 
@@ -276,8 +359,9 @@ function computeMetrics(trades, settings) {
   const byDay = {};
   sorted.forEach(t => {
     const k = dayKey(t.closeDate);
-    if (!byDay[k]) byDay[k] = { date: k, pnl: 0, count: 0, trades: [] };
+    if (!byDay[k]) byDay[k] = { date: k, pnl: 0, pct: 0, count: 0, trades: [] };
     byDay[k].pnl += Number(t.pnl) || 0;
+    byDay[k].pct += pctOf(t);
     byDay[k].count += 1;
     byDay[k].trades.push(t);
   });
@@ -286,8 +370,9 @@ function computeMetrics(trades, settings) {
   const byMonth = {};
   sorted.forEach(t => {
     const k = monthKey(t.closeDate);
-    if (!byMonth[k]) byMonth[k] = { month: k, pnl: 0, count: 0 };
+    if (!byMonth[k]) byMonth[k] = { month: k, pnl: 0, pct: 0, count: 0 };
     byMonth[k].pnl += Number(t.pnl) || 0;
+    byMonth[k].pct += pctOf(t);
     byMonth[k].count += 1;
   });
   const monthly = Object.values(byMonth).sort((a, b) => a.month.localeCompare(b.month));
@@ -295,19 +380,21 @@ function computeMetrics(trades, settings) {
   // by pair
   const byPair = {};
   sorted.forEach(t => {
-    if (!byPair[t.pair]) byPair[t.pair] = { pair: t.pair, pnl: 0, count: 0, wins: 0 };
+    if (!byPair[t.pair]) byPair[t.pair] = { pair: t.pair, pnl: 0, pct: 0, count: 0, wins: 0 };
     byPair[t.pair].pnl += Number(t.pnl) || 0;
+    byPair[t.pair].pct += pctOf(t);
     byPair[t.pair].count += 1;
     if (Number(t.pnl) > 0) byPair[t.pair].wins += 1;
   });
-  const pairs = Object.values(byPair).sort((a, b) => b.pnl - a.pnl);
+  const pairs = Object.values(byPair).sort((a, b) => b.pct - a.pct);
 
   // today / this month
-  const today = new Date();
-  const todayKey = dayKey(today);
-  const thisMonthKey = monthKey(today);
+  const todayKey = dayKey(new Date());
+  const thisMonthKey = monthKey(new Date());
   const todayPnl = byDay[todayKey]?.pnl || 0;
+  const todayPct = byDay[todayKey]?.pct || 0;
   const monthPnl = byMonth[thisMonthKey]?.pnl || 0;
+  const monthPct = byMonth[thisMonthKey]?.pct || 0;
 
   // streak
   let streak = 0;
@@ -319,14 +406,20 @@ function computeMetrics(trades, settings) {
     else break;
   }
 
-  const best = sorted.reduce((b, t) => (!b || Number(t.pnl) > Number(b.pnl) ? t : b), null);
-  const worst = sorted.reduce((w, t) => (!w || Number(t.pnl) < Number(w.pnl) ? t : w), null);
+  const best = sorted.reduce((b, t) => (!b || pctOf(t) > pctOf(b) ? t : b), null);
+  const worst = sorted.reduce((w, t) => (!w || pctOf(t) < pctOf(w) ? t : w), null);
 
   return {
-    totalPnl, winRate, wins: wins.length, losses: losses.length, total: sorted.length,
-    grossProfit, grossLoss, profitFactor, avgWin, avgLoss, expectancy, growth,
-    currentEquity: initialCapital + totalPnl, maxDd,
-    equity, byDay, monthly, pairs, todayPnl, monthPnl, streak, best, worst, initialCapital
+    totalPnl, totalPct,
+    winRate, wins: wins.length, losses: losses.length, total: sorted.length,
+    grossProfit, grossLoss, grossProfitPct, grossLossPct,
+    profitFactor,
+    avgWin, avgLoss, avgWinPct, avgLossPct,
+    expectancy, expectancyPct,
+    maxDd,
+    equity, byDay, monthly, pairs,
+    todayPnl, todayPct, monthPnl, monthPct,
+    streak, best, worst,
   };
 }
 
@@ -341,41 +434,37 @@ function Dashboard({ data }) {
 
   return (
     <div className="space-y-5">
-      {/* Top KPIs */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <Kpi
+      {/* Top KPIs - % primary, $ secondary */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <KpiPctDual
           label="PnL Total"
-          value={fmtMoney(m.totalPnl, cur)}
-          sub={fmtPct(m.growth) + ' sobre capital'}
-          tone={m.totalPnl >= 0 ? 'pos' : 'neg'}
+          pct={m.totalPct}
+          dollars={m.totalPnl}
+          cur={cur}
           icon={Wallet}
+          sub={`${m.total} operaci${m.total === 1 ? 'ón' : 'ones'}`}
           big
         />
-        <Kpi
+        <KpiPctDual
           label="PnL Hoy"
-          value={fmtMoney(m.todayPnl, cur)}
+          pct={m.todayPct}
+          dollars={m.todayPnl}
+          cur={cur}
+          icon={m.todayPct >= 0 ? ArrowUpRight : ArrowDownRight}
           sub={new Date().toLocaleDateString('es-AR', { weekday: 'long', day: 'numeric', month: 'short' })}
-          tone={m.todayPnl > 0 ? 'pos' : m.todayPnl < 0 ? 'neg' : 'neutral'}
-          icon={m.todayPnl >= 0 ? ArrowUpRight : ArrowDownRight}
         />
-        <Kpi
+        <KpiPctDual
           label="PnL del mes"
-          value={fmtMoney(m.monthPnl, cur)}
-          sub={new Date().toLocaleDateString('es-AR', { month: 'long', year: 'numeric' })}
-          tone={m.monthPnl > 0 ? 'pos' : m.monthPnl < 0 ? 'neg' : 'neutral'}
+          pct={m.monthPct}
+          dollars={m.monthPnl}
+          cur={cur}
           icon={CalendarIcon}
-        />
-        <Kpi
-          label="Equity actual"
-          value={fmtMoney(m.currentEquity, cur)}
-          sub={`inicial ${fmtMoney(m.initialCapital, cur)}`}
-          tone="neutral"
-          icon={DollarSign}
+          sub={new Date().toLocaleDateString('es-AR', { month: 'long', year: 'numeric' })}
         />
       </div>
 
-      {/* Equity curve */}
-      <Panel title="Curva de equity" subtitle="Evolución del capital">
+      {/* Cumulative % curve */}
+      <Panel title="Crecimiento acumulado" subtitle="Suma acumulada de los % por operación">
         <div className="h-72">
           <ResponsiveContainer>
             <AreaChart data={m.equity.map((p, i) => ({ ...p, i }))} margin={{ top: 10, right: 8, left: -10, bottom: 0 }}>
@@ -390,11 +479,11 @@ function Dashboard({ data }) {
               <YAxis
                 stroke="var(--text-faint)"
                 tick={{ fill: 'var(--text-faint)', fontSize: 11, fontFamily: 'JetBrains Mono' }}
-                tickFormatter={(v) => '$' + Math.round(v / 1000) + 'k'}
+                tickFormatter={(v) => v.toFixed(1) + '%'}
                 width={55}
               />
               <Tooltip content={<EquityTip cur={cur} />} />
-              <Area type="monotone" dataKey="equity" stroke="var(--profit)" strokeWidth={2} fill="url(#eq)" />
+              <Area type="monotone" dataKey="cumPct" stroke="var(--profit)" strokeWidth={2} fill="url(#eq)" />
             </AreaChart>
           </ResponsiveContainer>
         </div>
@@ -405,24 +494,24 @@ function Dashboard({ data }) {
         <MiniKpi label="Win rate" value={m.winRate.toFixed(1) + '%'} tone={m.winRate >= 50 ? 'pos' : 'neg'} />
         <MiniKpi label="Operaciones" value={m.total} />
         <MiniKpi label="Profit factor" value={isFinite(m.profitFactor) ? m.profitFactor.toFixed(2) : '∞'} tone={m.profitFactor >= 1.5 ? 'pos' : m.profitFactor >= 1 ? 'neutral' : 'neg'} />
-        <MiniKpi label="Expectancy" value={fmtMoney(m.expectancy, cur)} tone={m.expectancy >= 0 ? 'pos' : 'neg'} />
+        <MiniKpi label="Expectancy" value={fmtPct(m.expectancyPct)} tone={m.expectancyPct >= 0 ? 'pos' : 'neg'} />
         <MiniKpi label="Drawdown máx" value={m.maxDd.toFixed(2) + '%'} tone="neg" />
         <MiniKpi label="Racha" value={m.streak === 0 ? '—' : (m.streak > 0 ? `+${m.streak}` : `${m.streak}`)} tone={m.streak > 0 ? 'pos' : m.streak < 0 ? 'neg' : 'neutral'} />
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        {/* Monthly PnL */}
-        <Panel title="PnL mensual" subtitle="Rendimiento por mes">
+        {/* Monthly % */}
+        <Panel title="Rendimiento mensual" subtitle="% acumulado por mes">
           <div className="h-64">
             <ResponsiveContainer>
               <BarChart data={m.monthly} margin={{ top: 10, right: 8, left: -10, bottom: 0 }}>
                 <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" opacity={0.35} />
                 <XAxis dataKey="month" stroke="var(--text-faint)" tick={{ fill: 'var(--text-faint)', fontSize: 11, fontFamily: 'JetBrains Mono' }} />
-                <YAxis stroke="var(--text-faint)" tick={{ fill: 'var(--text-faint)', fontSize: 11, fontFamily: 'JetBrains Mono' }} width={55} />
+                <YAxis stroke="var(--text-faint)" tick={{ fill: 'var(--text-faint)', fontSize: 11, fontFamily: 'JetBrains Mono' }} width={55} tickFormatter={(v) => v.toFixed(1) + '%'} />
                 <Tooltip content={<MonthlyTip cur={cur} />} />
-                <Bar dataKey="pnl" radius={[4, 4, 0, 0]}>
+                <Bar dataKey="pct" radius={[4, 4, 0, 0]}>
                   {m.monthly.map((d, i) => (
-                    <Cell key={i} fill={d.pnl >= 0 ? 'var(--profit)' : 'var(--loss)'} />
+                    <Cell key={i} fill={d.pct >= 0 ? 'var(--profit)' : 'var(--loss)'} />
                   ))}
                 </Bar>
               </BarChart>
@@ -434,24 +523,29 @@ function Dashboard({ data }) {
         <Panel title="Rendimiento por par" subtitle="Desglose por instrumento">
           <div className="space-y-2.5 pt-1">
             {m.pairs.slice(0, 8).map(p => {
-              const maxAbs = Math.max(...m.pairs.map(x => Math.abs(x.pnl))) || 1;
-              const pct = (Math.abs(p.pnl) / maxAbs) * 100;
+              const maxAbs = Math.max(...m.pairs.map(x => Math.abs(x.pct))) || 1;
+              const barPct = (Math.abs(p.pct) / maxAbs) * 100;
               const wr = p.count ? ((p.wins / p.count) * 100) : 0;
               return (
                 <div key={p.pair}>
-                  <div className="flex items-center justify-between text-sm mb-1">
+                  <div className="flex items-center justify-between text-sm mb-1 gap-2">
                     <span className="font-mono font-medium" style={{ color: 'var(--text)' }}>{p.pair}</span>
                     <span className="text-xs" style={{ color: 'var(--text-dim)' }}>
                       {p.count} ops · {wr.toFixed(0)}% wr
                     </span>
-                    <span className="font-mono text-sm" style={{ color: p.pnl >= 0 ? 'var(--profit)' : 'var(--loss)' }}>
-                      {fmtMoney(p.pnl, cur)}
-                    </span>
+                    <div className="text-right">
+                      <div className="font-mono text-sm font-semibold" style={{ color: p.pct >= 0 ? 'var(--profit)' : 'var(--loss)' }}>
+                        {fmtPct(p.pct)}
+                      </div>
+                      <div className="font-mono text-[10px]" style={{ color: 'var(--text-faint)' }}>
+                        {fmtMoney(p.pnl, cur)}
+                      </div>
+                    </div>
                   </div>
                   <div className="h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--surface-2)' }}>
                     <div className="h-full rounded-full transition-all" style={{
-                      width: pct + '%',
-                      background: p.pnl >= 0 ? 'var(--profit)' : 'var(--loss)',
+                      width: barPct + '%',
+                      background: p.pct >= 0 ? 'var(--profit)' : 'var(--loss)',
                       opacity: 0.85
                     }} />
                   </div>
@@ -475,6 +569,7 @@ function Dashboard({ data }) {
 
 function BestWorstCard({ trade, type, cur }) {
   const pos = type === 'best';
+  const pct = pctOf(trade);
   return (
     <Panel>
       <div className="flex items-center gap-2 mb-2">
@@ -483,14 +578,19 @@ function BestWorstCard({ trade, type, cur }) {
           {pos ? 'Mejor operación' : 'Peor operación'}
         </span>
       </div>
-      <div className="flex items-baseline justify-between">
+      <div className="flex items-baseline justify-between gap-3">
         <span className="font-mono text-lg" style={{ color: 'var(--text)' }}>{trade.pair}</span>
-        <span className="font-display text-2xl" style={{ color: pos ? 'var(--profit)' : 'var(--loss)' }}>
-          {fmtMoney(trade.pnl, cur)}
-        </span>
+        <div className="text-right">
+          <div className="font-display text-2xl" style={{ color: pos ? 'var(--profit)' : 'var(--loss)' }}>
+            {fmtPct(pct)}
+          </div>
+          <div className="font-mono text-xs" style={{ color: 'var(--text-faint)' }}>
+            {fmtMoney(trade.pnl, cur)}
+          </div>
+        </div>
       </div>
       <div className="text-xs mt-2 font-mono" style={{ color: 'var(--text-faint)' }}>
-        {fmtDate(trade.closeDate)} · {trade.lots} lotes · {trade.type?.toUpperCase()}
+        {fmtDate(trade.closeDate)} · {trade.lots} lotes · {trade.type?.toUpperCase()} · cuenta {fmtMoney(tradeAccountValue(trade), cur)}
       </div>
     </Panel>
   );
@@ -501,9 +601,9 @@ function EquityTip({ active, payload, cur }) {
   const p = payload[0].payload;
   return (
     <div className="glass rounded-lg px-3 py-2 text-xs font-mono">
-      <div style={{ color: 'var(--text)' }}>{fmtMoney(p.equity, cur)}</div>
-      <div style={{ color: p.pnl >= 0 ? 'var(--profit)' : 'var(--loss)' }}>
-        {(p.pnl >= 0 ? '+' : '') + fmtMoney(p.pnl, cur)}
+      <div style={{ color: 'var(--text)' }}>Acumulado: {fmtPct(p.cumPct)}</div>
+      <div style={{ color: p.pct >= 0 ? 'var(--profit)' : 'var(--loss)' }}>
+        Este trade: {fmtPct(p.pct)} ({fmtMoney(p.pnl, cur)})
       </div>
       <div style={{ color: 'var(--text-dim)' }}>{fmtDate(p.date)} · {p.pair}</div>
     </div>
@@ -515,7 +615,8 @@ function MonthlyTip({ active, payload, cur }) {
   return (
     <div className="glass rounded-lg px-3 py-2 text-xs font-mono">
       <div style={{ color: 'var(--text)' }}>{p.month}</div>
-      <div style={{ color: p.pnl >= 0 ? 'var(--profit)' : 'var(--loss)' }}>{fmtMoney(p.pnl, cur)}</div>
+      <div style={{ color: p.pct >= 0 ? 'var(--profit)' : 'var(--loss)' }}>{fmtPct(p.pct)}</div>
+      <div style={{ color: 'var(--text-faint)' }}>{fmtMoney(p.pnl, cur)}</div>
       <div style={{ color: 'var(--text-dim)' }}>{p.count} ops</div>
     </div>
   );
@@ -565,12 +666,36 @@ function MiniKpi({ label, value, tone = 'neutral' }) {
   );
 }
 
+// KPI with percentage as primary value and dollar amount as secondary info below.
+function KpiPctDual({ label, pct, dollars, cur = 'USD', sub, icon: Icon, big }) {
+  const tone = pct > 0 ? 'pos' : pct < 0 ? 'neg' : 'neutral';
+  const color = tone === 'pos' ? 'var(--profit)' : tone === 'neg' ? 'var(--loss)' : 'var(--text)';
+  return (
+    <div className="glass-kpi rounded-xl p-4">
+      <div className="flex items-center justify-between mb-2">
+        <span className="text-xs uppercase tracking-wider" style={{ color: 'var(--text-dim)', letterSpacing: '0.1em' }}>{label}</span>
+        {Icon && <Icon size={14} style={{ color: 'var(--text-faint)' }} />}
+      </div>
+      <div className="flex items-baseline gap-2 flex-wrap">
+        <div className={`font-mono ${big ? 'text-3xl sm:text-4xl' : 'text-2xl sm:text-3xl'} font-semibold leading-none`} style={{ color }}>
+          {fmtPct(pct)}
+        </div>
+        <div className="font-mono text-sm" style={{ color: 'var(--text-faint)' }}>
+          {fmtMoney(dollars, cur)}
+        </div>
+      </div>
+      {sub && <div className="text-xs mt-2" style={{ color: 'var(--text-faint)' }}>{sub}</div>}
+    </div>
+  );
+}
+
 // ---------- Trades list ----------
-function TradesList({ data, onDelete, onUpdate, brokerOffset = 0 }) {
+function TradesList({ data, onDelete, onUpdate, defaultTimezone = 0 }) {
   const [filter, setFilter] = useState('');
   const [pairFilter, setPairFilter] = useState('');
   const [editingId, setEditingId] = useState(null);
 
+  const cur = data.settings.currency;
   const pairs = useMemo(() => [...new Set(data.trades.map(t => t.pair))].sort(), [data.trades]);
   const rows = useMemo(() => {
     let r = [...data.trades].sort((a, b) => new Date(b.closeDate) - new Date(a.closeDate));
@@ -608,7 +733,7 @@ function TradesList({ data, onDelete, onUpdate, brokerOffset = 0 }) {
 
       <div className="glass-panel rounded-xl overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full text-sm">
+          <table className="w-full text-sm" style={{ minWidth: 920 }}>
             <thead>
               <tr className="text-left" style={{ background: 'var(--surface-2)' }}>
                 <Th>Apertura</Th>
@@ -617,12 +742,16 @@ function TradesList({ data, onDelete, onUpdate, brokerOffset = 0 }) {
                 <Th>Tipo</Th>
                 <Th className="text-right">Lotes</Th>
                 <Th className="text-right">PnL</Th>
+                <Th className="text-right">%</Th>
+                <Th className="text-right">Valor cuenta</Th>
                 <Th></Th>
               </tr>
             </thead>
             <tbody>
               {rows.map(t => editingId === t.id ? (
-                <EditRow key={t.id} trade={t} brokerOffset={brokerOffset} onSave={(patch) => { onUpdate(t.id, patch); setEditingId(null); }} onCancel={() => setEditingId(null)} />
+                <EditRow key={t.id} trade={t} defaultTimezone={defaultTimezone} cur={cur}
+                  onSave={(patch) => { onUpdate(t.id, patch); setEditingId(null); }}
+                  onCancel={() => setEditingId(null)} />
               ) : (
                 <tr key={t.id} className="hover:bg-opacity-50 transition-colors" style={{ borderTop: '1px solid var(--border)' }}>
                   <Td>
@@ -645,7 +774,17 @@ function TradesList({ data, onDelete, onUpdate, brokerOffset = 0 }) {
                   <Td className="text-right font-mono">{Number(t.lots).toFixed(2)}</Td>
                   <Td className="text-right">
                     <span className="font-mono font-semibold" style={{ color: Number(t.pnl) >= 0 ? 'var(--profit)' : 'var(--loss)' }}>
-                      {fmtMoney(t.pnl)}
+                      {fmtMoney(t.pnl, cur)}
+                    </span>
+                  </Td>
+                  <Td className="text-right">
+                    <span className="font-mono font-semibold text-sm" style={{ color: pctOf(t) >= 0 ? 'var(--profit)' : 'var(--loss)' }}>
+                      {fmtPct(pctOf(t))}
+                    </span>
+                  </Td>
+                  <Td className="text-right">
+                    <span className="font-mono text-xs" style={{ color: 'var(--text-dim)' }}>
+                      {fmtMoney(tradeAccountValue(t), cur)}
                     </span>
                   </Td>
                   <Td className="text-right">
@@ -678,51 +817,113 @@ function Td({ children, className = '' }) {
   return <td className={`px-3 py-2.5 ${className}`} style={{ color: 'var(--text)' }}>{children}</td>;
 }
 
-function EditRow({ trade, onSave, onCancel, brokerOffset = 0 }) {
+function EditRow({ trade, onSave, onCancel, defaultTimezone = 0, cur = 'USD' }) {
+  // Use the trade's own tz for editing so the displayed times match what the user
+  // originally entered, regardless of the current default.
+  const tz = tradeTz(trade, defaultTimezone);
   const [f, setF] = useState({
-    openDate: utcToBrokerLocalInput(trade.openDate, brokerOffset),
-    closeDate: utcToBrokerLocalInput(trade.closeDate, brokerOffset),
+    openDate: utcToTzLocalInput(trade.openDate, tz),
+    closeDate: utcToTzLocalInput(trade.closeDate, tz),
     pair: trade.pair,
     type: trade.type || 'buy',
     lots: trade.lots,
-    pnl: trade.pnl
+    pnl: trade.pnl,
+    accountValue: tradeAccountValue(trade),
+    tz: tz,
   });
+
+  // When the tz field changes, re-display the same UTC moment in the new tz so the
+  // user can correct a wrongly-set timezone without re-typing the date.
+  const onTzChange = (newTz) => {
+    setF(prev => {
+      // Reinterpret the *displayed* date as the previous tz, then re-emit in the new tz.
+      const utcOpen = tzLocalToUTC(prev.openDate, prev.tz);
+      const utcClose = tzLocalToUTC(prev.closeDate, prev.tz);
+      return {
+        ...prev,
+        tz: newTz,
+        openDate: utcToTzLocalInput(utcOpen, newTz),
+        closeDate: utcToTzLocalInput(utcClose, newTz),
+      };
+    });
+  };
+
+  const previewPct = (Number(f.accountValue) > 0)
+    ? (Number(f.pnl) || 0) / Number(f.accountValue) * 100
+    : 0;
+
   const save = () => {
     onSave({
-      openDate: brokerLocalToUTC(f.openDate, brokerOffset),
-      closeDate: brokerLocalToUTC(f.closeDate, brokerOffset),
+      openDate: tzLocalToUTC(f.openDate, f.tz),
+      closeDate: tzLocalToUTC(f.closeDate, f.tz),
       pair: f.pair.toUpperCase(),
       type: f.type,
       lots: Number(f.lots),
-      pnl: Number(f.pnl)
+      pnl: Number(f.pnl),
+      accountValue: Number(f.accountValue) || DEFAULT_ACCOUNT_VALUE,
+      tz: Number(f.tz) || 0,
     });
   };
   return (
-    <tr style={{ borderTop: '1px solid var(--border)', background: 'rgba(255,255,255,0.03)' }}>
-      <Td><input type="datetime-local" value={f.openDate} onChange={e => setF({ ...f, openDate: e.target.value })} className="w-full px-1 py-0.5 text-xs font-mono rounded" style={inlineInput} /></Td>
-      <Td><input type="datetime-local" value={f.closeDate} onChange={e => setF({ ...f, closeDate: e.target.value })} className="w-full px-1 py-0.5 text-xs font-mono rounded" style={inlineInput} /></Td>
-      <Td><input type="text" value={f.pair} onChange={e => setF({ ...f, pair: e.target.value })} className="w-20 px-1 py-0.5 text-xs font-mono rounded" style={inlineInput} /></Td>
-      <Td>
-        <select value={f.type} onChange={e => setF({ ...f, type: e.target.value })} className="px-1 py-0.5 text-xs rounded" style={inlineInput}>
-          <option value="buy">Compra</option>
-          <option value="sell">Venta</option>
-        </select>
-      </Td>
-      <Td><input type="number" step="0.01" value={f.lots} onChange={e => setF({ ...f, lots: e.target.value })} className="w-16 px-1 py-0.5 text-xs font-mono rounded text-right" style={inlineInput} /></Td>
-      <Td><input type="number" step="0.01" value={f.pnl} onChange={e => setF({ ...f, pnl: e.target.value })} className="w-20 px-1 py-0.5 text-xs font-mono rounded text-right" style={inlineInput} /></Td>
-      <Td className="text-right">
-        <div className="flex justify-end gap-1">
-          <button onClick={save} className="p-1.5 rounded" style={{ color: 'var(--profit)' }}><Save size={13} /></button>
-          <button onClick={onCancel} className="p-1.5 rounded" style={{ color: 'var(--text-faint)' }}><X size={13} /></button>
-        </div>
-      </Td>
-    </tr>
+    <>
+      <tr style={{ borderTop: '1px solid var(--border)', background: 'rgba(255,255,255,0.03)' }}>
+        <Td><input type="datetime-local" value={f.openDate} onChange={e => setF({ ...f, openDate: e.target.value })} className="w-full px-1 py-0.5 text-xs font-mono rounded" style={inlineInput} /></Td>
+        <Td><input type="datetime-local" value={f.closeDate} onChange={e => setF({ ...f, closeDate: e.target.value })} className="w-full px-1 py-0.5 text-xs font-mono rounded" style={inlineInput} /></Td>
+        <Td><input type="text" value={f.pair} onChange={e => setF({ ...f, pair: e.target.value })} className="w-20 px-1 py-0.5 text-xs font-mono rounded" style={inlineInput} /></Td>
+        <Td>
+          <select value={f.type} onChange={e => setF({ ...f, type: e.target.value })} className="px-1 py-0.5 text-xs rounded" style={inlineInput}>
+            <option value="buy">Compra</option>
+            <option value="sell">Venta</option>
+          </select>
+        </Td>
+        <Td><input type="number" step="0.01" value={f.lots} onChange={e => setF({ ...f, lots: e.target.value })} className="w-16 px-1 py-0.5 text-xs font-mono rounded text-right" style={inlineInput} /></Td>
+        <Td><input type="number" step="0.01" value={f.pnl} onChange={e => setF({ ...f, pnl: e.target.value })} className="w-20 px-1 py-0.5 text-xs font-mono rounded text-right" style={inlineInput} /></Td>
+        <Td className="text-right">
+          <span className="font-mono text-xs font-semibold" style={{ color: previewPct >= 0 ? 'var(--profit)' : 'var(--loss)' }}>
+            {fmtPct(previewPct)}
+          </span>
+        </Td>
+        <Td><input type="number" step="1" min="0" value={f.accountValue} onChange={e => setF({ ...f, accountValue: e.target.value })} className="w-24 px-1 py-0.5 text-xs font-mono rounded text-right" style={inlineInput} title="Valor de la cuenta cuando se hizo este trade" /></Td>
+        <Td className="text-right">
+          <div className="flex justify-end gap-1">
+            <button onClick={save} className="p-1.5 rounded" style={{ color: 'var(--profit)' }}><Save size={13} /></button>
+            <button onClick={onCancel} className="p-1.5 rounded" style={{ color: 'var(--text-faint)' }}><X size={13} /></button>
+          </div>
+        </Td>
+      </tr>
+      {/* Second row inside the edit slot — tz selector + helper text */}
+      <tr style={{ background: 'rgba(255,255,255,0.03)' }}>
+        <Td colSpan={9}>
+          <div className="flex flex-wrap items-center gap-3 text-xs" style={{ color: 'var(--text-dim)' }}>
+            <span className="flex items-center gap-1.5">
+              <Globe size={12} style={{ color: 'var(--text-faint)' }} />
+              <span>Timezone original:</span>
+            </span>
+            <select
+              value={f.tz}
+              onChange={e => onTzChange(Number(e.target.value))}
+              className="px-2 py-1 rounded text-xs font-mono"
+              style={inlineInput}
+              title="Cambiar la timezone reajusta los horarios mostrados sin alterar el momento absoluto."
+            >
+              {TZ_PRESETS.some(p => p.v === Number(f.tz)) ? null : (
+                <option value={f.tz}>{offsetLabel(f.tz)}</option>
+              )}
+              {TZ_PRESETS.map(p => (
+                <option key={p.v} value={p.v}>{p.l}</option>
+              ))}
+            </select>
+            <span style={{ color: 'var(--text-faint)' }}>· cambiar la TZ ajusta lo que ves, no el momento real guardado</span>
+          </div>
+        </Td>
+      </tr>
+    </>
   );
 }
 const inlineInput = { background: 'var(--bg)', border: '1px solid var(--border)', color: 'var(--text)', outline: 'none' };
 
 // ---------- Add tab ----------
-function AddTab({ onAdd, brokerOffset }) {
+function AddTab({ onAdd, defaultTimezone = 0 }) {
   const [mode, setMode] = useState('manual');
   return (
     <div className="space-y-4">
@@ -730,8 +931,8 @@ function AddTab({ onAdd, brokerOffset }) {
         <ModeBtn active={mode === 'manual'} onClick={() => setMode('manual')} icon={Pencil} label="Carga manual" />
         <ModeBtn active={mode === 'excel'} onClick={() => setMode('excel')} icon={FileSpreadsheet} label="Desde Excel / CSV" />
       </div>
-      {mode === 'manual' && <ManualForm onAdd={onAdd} brokerOffset={brokerOffset} />}
-      {mode === 'excel' && <ExcelImporter onAdd={onAdd} brokerOffset={brokerOffset} />}
+      {mode === 'manual' && <ManualForm onAdd={onAdd} defaultTimezone={defaultTimezone} />}
+      {mode === 'excel' && <ExcelImporter onAdd={onAdd} defaultTimezone={defaultTimezone} />}
     </div>
   );
 }
@@ -749,45 +950,106 @@ function ModeBtn({ active, onClick, icon: Icon, label }) {
   );
 }
 
-function ManualForm({ onAdd, brokerOffset = 0 }) {
-  // Default date: "now" in broker time
-  const defaultDate = useMemo(() => {
-    const ms = Date.now() + brokerOffset * 3600 * 1000;
-    const d = new Date(ms);
-    return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth()+1)}-${pad2(d.getUTCDate())}T${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
-  }, [brokerOffset]);
+function ManualForm({ onAdd, defaultTimezone = 0 }) {
+  // Per-operation timezone (independent of the global default after the form mounts)
+  const [tz, setTz] = useState(defaultTimezone);
+  const defaultDate = useMemo(() => nowTzLocalInput(tz), [tz]);
 
   const [f, setF] = useState({
-    openDate: defaultDate, closeDate: defaultDate, pair: 'EURUSD', type: 'buy', lots: '0.10', pnl: '', notes: ''
+    openDate: defaultDate,
+    closeDate: defaultDate,
+    pair: 'EURUSD',
+    type: 'buy',
+    lots: '0.10',
+    pnl: '',
+    accountValue: '',
+    notes: ''
   });
+
+  // When tz changes, reinterpret the displayed dates so the chosen moment stays the same
+  // *unless* the user hasn't typed yet (still using the default "now"), in which case
+  // we just refresh "now" in the new tz.
   useEffect(() => {
-    setF(prev => ({ ...prev, openDate: defaultDate, closeDate: defaultDate }));
-  }, [defaultDate]);
+    setF(prev => {
+      const isDefaultOpen = prev.openDate === defaultDate;
+      const isDefaultClose = prev.closeDate === defaultDate;
+      const newDefault = nowTzLocalInput(tz);
+      return {
+        ...prev,
+        openDate: isDefaultOpen ? newDefault : prev.openDate,
+        closeDate: isDefaultClose ? newDefault : prev.closeDate,
+      };
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tz]);
 
   const submit = (e) => {
     e.preventDefault();
-    if (!f.pair || f.pnl === '' || !f.lots) return;
+    if (!f.pair || f.pnl === '' || !f.lots || !f.accountValue) return;
     onAdd([{
-      openDate: brokerLocalToUTC(f.openDate, brokerOffset),
-      closeDate: brokerLocalToUTC(f.closeDate, brokerOffset),
+      openDate: tzLocalToUTC(f.openDate, tz),
+      closeDate: tzLocalToUTC(f.closeDate, tz),
       pair: f.pair.toUpperCase().trim(),
       type: f.type,
       lots: Number(f.lots),
       pnl: Number(f.pnl),
+      accountValue: Number(f.accountValue),
+      tz: Number(tz),
       notes: f.notes
     }]);
     setF({ ...f, pnl: '', notes: '' });
   };
 
-  const gmt = offsetLabel(brokerOffset);
+  const previewPct = (Number(f.accountValue) > 0 && f.pnl !== '')
+    ? (Number(f.pnl) || 0) / Number(f.accountValue) * 100
+    : null;
+
+  const gmt = offsetLabel(tz);
 
   return (
-    <Panel title="Nueva operación" subtitle={`Ingresá los horarios tal como aparecen en MT5 (hora del broker: ${gmt}). Se guardan en UTC y se muestran en tu hora local.`}>
+    <Panel
+      title="Nueva operación"
+      subtitle={`Cargá los horarios tal como aparecen en MT5. Esta operación se guarda con su propio timezone (${gmt}) y valor de cuenta para que los % se calculen bien aunque uses cuentas distintas.`}
+    >
       <form onSubmit={submit} className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
-        <Field label={`Apertura · hora broker ${gmt}`}>
+        {/* Timezone selector — per operation */}
+        <div className="md:col-span-2">
+          <Field label={`Timezone de carga · esta operación (${gmt})`}>
+            <div className="flex flex-wrap gap-1.5">
+              {TZ_PRESETS.some(p => p.v === Number(tz)) ? null : (
+                <button type="button" onClick={() => {}} className="px-2.5 py-1.5 rounded text-[11px] font-mono"
+                  style={{ background: 'var(--accent)', color: '#0a0a0c', border: '1px solid var(--accent)' }}>
+                  {offsetLabel(tz)} (custom)
+                </button>
+              )}
+              {TZ_PRESETS.map(p => (
+                <button
+                  key={p.v}
+                  type="button"
+                  onClick={() => setTz(p.v)}
+                  className="px-2.5 py-1.5 rounded text-[11px]"
+                  style={{
+                    background: Number(tz) === p.v ? 'var(--accent)' : 'var(--surface-2)',
+                    color: Number(tz) === p.v ? '#0a0a0c' : 'var(--text-dim)',
+                    border: '1px solid var(--border)',
+                    fontFamily: Number(tz) === p.v ? 'JetBrains Mono, monospace' : 'inherit',
+                    fontWeight: Number(tz) === p.v ? 600 : 400,
+                  }}
+                >
+                  {p.l}
+                </button>
+              ))}
+            </div>
+            <div className="mt-1.5 text-[11px]" style={{ color: 'var(--text-faint)' }}>
+              Por defecto: {offsetLabel(defaultTimezone)} (configurable en Ajustes). Cada operación guarda su TZ.
+            </div>
+          </Field>
+        </div>
+
+        <Field label={`Apertura · hora ${gmt}`}>
           <input type="datetime-local" required value={f.openDate} onChange={e => setF({ ...f, openDate: e.target.value })} style={inputStyle} className="w-full px-3 py-2 rounded-md font-mono text-sm" />
         </Field>
-        <Field label={`Cierre · hora broker ${gmt}`}>
+        <Field label={`Cierre · hora ${gmt}`}>
           <input type="datetime-local" required value={f.closeDate} onChange={e => setF({ ...f, closeDate: e.target.value })} style={inputStyle} className="w-full px-3 py-2 rounded-md font-mono text-sm" />
         </Field>
         <Field label="Par">
@@ -804,6 +1066,35 @@ function ManualForm({ onAdd, brokerOffset = 0 }) {
         </Field>
         <Field label="PnL">
           <input type="number" step="0.01" required value={f.pnl} onChange={e => setF({ ...f, pnl: e.target.value })} placeholder="ej: 45.20 o -12.50" style={inputStyle} className="w-full px-3 py-2 rounded-md font-mono text-sm" />
+        </Field>
+        <Field label="Valor de la cuenta">
+          <div className="relative">
+            <input type="number" step="1" min="0" required value={f.accountValue} onChange={e => setF({ ...f, accountValue: e.target.value })} placeholder="ej: 5000 (para una cuenta de $5K)" style={inputStyle} className="w-full px-3 py-2 rounded-md font-mono text-sm" />
+            <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs" style={{ color: 'var(--text-faint)' }}>USD</span>
+          </div>
+          <div className="mt-1 text-[11px]" style={{ color: 'var(--text-faint)' }}>
+            Capital de la cuenta donde se hizo este trade. Se usa para calcular el %.
+          </div>
+        </Field>
+        <Field label="Resultado en %">
+          <div
+            className="w-full px-3 py-2 rounded-md font-mono text-sm flex items-center justify-between"
+            style={{
+              background: 'var(--bg)',
+              border: '1px solid var(--border)',
+              color: previewPct === null ? 'var(--text-faint)' : (previewPct >= 0 ? 'var(--profit)' : 'var(--loss)'),
+              minHeight: 38
+            }}
+          >
+            <span style={{ fontWeight: 600 }}>
+              {previewPct === null ? '—' : fmtPct(previewPct)}
+            </span>
+            {previewPct !== null && (
+              <span className="text-[10px]" style={{ color: 'var(--text-faint)' }}>
+                {fmtMoney(Number(f.pnl) || 0)} ÷ {fmtMoney(Number(f.accountValue) || 0)}
+              </span>
+            )}
+          </div>
         </Field>
         <div className="md:col-span-2">
           <Field label="Notas (opcional)">
@@ -831,367 +1122,45 @@ function Field({ label, children }) {
 }
 const inputStyle = { background: 'var(--bg)', border: '1px solid var(--border)', color: 'var(--text)', outline: 'none' };
 
-// ---------- Image extractor ----------
-function ImageExtractor({ onAdd, brokerOffset = 0 }) {
-  const [imageData, setImageData] = useState(null);
-  const [imagePreview, setImagePreview] = useState(null);
-  const [mediaType, setMediaType] = useState(null);
-  const [extracting, setExtracting] = useState(false);
-  // Each item: { _openLocal, _closeLocal, pair, type, lots, pnl }
-  // _openLocal/_closeLocal are broker-local strings for datetime-local inputs
-  const [extracted, setExtracted] = useState(null);
-  const [error, setError] = useState(null);
-  const inputRef = useRef(null);
-
-  // Convert a normalized trade (UTC ISO dates) to an editable row with broker-local date strings
-  const toEditableRow = (t) => ({
-    _openLocal: utcToBrokerLocalInput(t.openDate, brokerOffset),
-    _closeLocal: utcToBrokerLocalInput(t.closeDate, brokerOffset),
-    pair: t.pair || '',
-    type: t.type === 'sell' ? 'sell' : 'buy',
-    lots: String(t.lots ?? ''),
-    pnl: String(t.pnl ?? '')
-  });
-
-  // Convert an editable row back to a storable trade (UTC ISO dates)
-  const fromEditableRow = (r) => ({
-    openDate: brokerLocalToUTC(r._openLocal, brokerOffset),
-    closeDate: brokerLocalToUTC(r._closeLocal, brokerOffset),
-    pair: r.pair.toUpperCase().trim(),
-    type: r.type,
-    lots: Number(r.lots) || 0,
-    pnl: Number(r.pnl) || 0
-  });
-
-  const updateExtracted = (i, field, val) =>
-    setExtracted(rows => rows.map((r, idx) => idx === i ? { ...r, [field]: val } : r));
-
-  const removeExtracted = (i) =>
-    setExtracted(rows => rows.filter((_, idx) => idx !== i));
-
-  const addExtractedRow = () => {
-    const now = Date.now() + brokerOffset * 3600 * 1000;
-    const d = new Date(now);
-    const local = `${d.getUTCFullYear()}-${pad2(d.getUTCMonth()+1)}-${pad2(d.getUTCDate())}T${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
-    setExtracted(rows => [...rows, { _openLocal: local, _closeLocal: local, pair: 'EURUSD', type: 'buy', lots: '0.10', pnl: '0' }]);
-  };
-
-  const handleFile = (file) => {
-    if (!file) return;
-    setError(null); setExtracted(null);
-    const reader = new FileReader();
-    reader.onload = (ev) => {
-      const res = ev.target.result;
-      setImageData(res.split(',')[1]);
-      setImagePreview(res);
-      setMediaType(file.type);
-    };
-    reader.readAsDataURL(file);
-  };
-
-  const extract = async () => {
-    if (!imageData) return;
-    setExtracting(true); setError(null);
-    try {
-      const prompt = `Sos un extractor de datos de capturas de MetaTrader 5. En esta imagen hay un historial de operaciones cerradas.
-
-Extrae TODAS las operaciones cerradas visibles y devolvé SOLO un array JSON (sin preámbulo, sin markdown, sin texto extra). Cada elemento debe tener esta forma exacta:
-
-{
-  "openDate": "YYYY-MM-DDTHH:MM:00",
-  "closeDate": "YYYY-MM-DDTHH:MM:00",
-  "pair": "EURUSD",
-  "type": "buy" o "sell",
-  "lots": 0.10,
-  "pnl": 25.30
-}
-
-Reglas:
-- Las fechas y horas deben ser EXACTAMENTE como aparecen en la imagen (es hora del servidor del broker, no la conviertas a otra zona horaria).
-- Si el año no está visible, asumí el año actual ${new Date().getFullYear()}.
-- El par debe ir en mayúsculas sin barras (EURUSD, no EUR/USD).
-- PnL es el profit o utilidad neta en dólares (incluyendo swap y comisión si están consolidados, o solo profit si se muestra separado).
-- Si no podés leer con certeza algún valor, omití esa operación completa.
-- Devolvé SOLO el array JSON, nada más.`;
-
-      const resp = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: 'claude-sonnet-4-20250514',
-          max_tokens: 2000,
-          messages: [{
-            role: 'user',
-            content: [
-              { type: 'image', source: { type: 'base64', media_type: mediaType, data: imageData } },
-              { type: 'text', text: prompt }
-            ]
-          }]
-        })
-      });
-      const data = await resp.json();
-      if (data.error) throw new Error(data.error.message || 'Error en la API');
-      const text = (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n').trim();
-      const parsed = JSON.parse(text.replace(/```json|```/g, '').trim());
-      if (!Array.isArray(parsed)) throw new Error('Respuesta inesperada');
-
-      // Normalise to editable row format
-      const editableRows = parsed
-        .map(t => {
-          const cleanOpen = String(t.openDate || '').replace(/Z$|[+-]\d\d:?\d\d$/, '').slice(0, 16);
-          const cleanClose = String(t.closeDate || '').replace(/Z$|[+-]\d\d:?\d\d$/, '').slice(0, 16);
-          return toEditableRow({
-            openDate: brokerLocalToUTC(cleanOpen, brokerOffset),
-            closeDate: brokerLocalToUTC(cleanClose, brokerOffset),
-            pair: (t.pair || '').toUpperCase(),
-            type: t.type === 'sell' ? 'sell' : 'buy',
-            lots: Number(t.lots) || 0,
-            pnl: Number(t.pnl) || 0
-          });
-        })
-        .filter(r => r.pair && r._openLocal && r._closeLocal);
-
-      if (!editableRows.length) throw new Error('No encontré operaciones válidas en la imagen.');
-      setExtracted(editableRows);
-    } catch (e) {
-      setError(e.message || 'No pude extraer las operaciones');
-    } finally {
-      setExtracting(false);
-    }
-  };
-
-  const confirm = () => {
-    if (!extracted?.length) return;
-    onAdd(extracted.map(fromEditableRow).filter(t => t.pair));
-    reset();
-  };
-
-  const reset = () => {
-    setImageData(null); setImagePreview(null); setExtracted(null); setError(null);
-    if (inputRef.current) inputRef.current.value = '';
-  };
-
-  return (
-    <Panel title="Extraer desde imagen de MT5" subtitle={`Subí una captura del historial. La IA lee los horarios como hora del broker (${offsetLabel(brokerOffset)}) y los convierte automáticamente.`}>
-      {!imagePreview ? (
-        <div
-          className="border-dashed rounded-lg p-8 text-center cursor-pointer transition-colors"
-          style={{ border: '2px dashed var(--border)', background: 'var(--bg)' }}
-          onClick={() => inputRef.current?.click()}
-          onDragOver={(e) => e.preventDefault()}
-          onDrop={(e) => { e.preventDefault(); handleFile(e.dataTransfer.files[0]); }}
-        >
-          <Upload size={28} className="mx-auto mb-2" style={{ color: 'var(--text-faint)' }} />
-          <div className="text-sm" style={{ color: 'var(--text)' }}>Tocá o arrastrá una imagen</div>
-          <div className="text-xs mt-1" style={{ color: 'var(--text-dim)' }}>JPG, PNG o WEBP desde tu celular o PC</div>
-          <input ref={inputRef} type="file" accept="image/*" className="hidden" onChange={e => handleFile(e.target.files?.[0])} />
-        </div>
-      ) : (
-        <div className="space-y-4">
-          <div className="relative rounded-lg overflow-hidden" style={{ border: '1px solid var(--border)' }}>
-            <img src={imagePreview} alt="preview" className="w-full max-h-80 object-contain" style={{ background: 'var(--bg)' }} />
-            <button onClick={reset} className="absolute top-2 right-2 p-1.5 rounded-md" style={{ background: 'rgba(0,0,0,0.7)', color: 'var(--text)' }}>
-              <X size={14} />
-            </button>
-          </div>
-
-          {!extracted && (
-            <button onClick={extract} disabled={extracting} className="w-full flex items-center justify-center gap-2 py-3 rounded-md text-sm font-semibold" style={{ background: 'var(--accent)', color: '#0a0a0c', opacity: extracting ? 0.6 : 1 }}>
-              {extracting ? <><Loader2 size={16} className="animate-spin" /> Analizando imagen...</> : <><Sparkles size={16} /> Extraer operaciones con IA</>}
-            </button>
-          )}
-
-          {error && (
-            <div className="rounded-md p-3 text-sm flex items-start gap-2" style={{ background: 'rgba(248,113,113,0.1)', border: '1px solid rgba(248,113,113,0.3)', color: 'var(--loss)' }}>
-              <AlertCircle size={16} className="flex-shrink-0 mt-0.5" />
-              <div>{error}</div>
-            </div>
-          )}
-
-          {extracted && (
-            <div className="space-y-3">
-              <div className="rounded-md p-3 text-sm flex items-center gap-2" style={{ background: 'rgba(74,222,128,0.1)', border: '1px solid rgba(74,222,128,0.3)', color: 'var(--profit)' }}>
-                <CheckCircle2 size={16} />
-                Detecté {extracted.length} operaci{extracted.length === 1 ? 'ón' : 'ones'}. Revisá, editá si es necesario, y confirmá.
-              </div>
-
-              {/* Editable table */}
-              <div className="rounded-lg overflow-hidden" style={{ border: '1px solid var(--border)' }}>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-xs" style={{ minWidth: 680 }}>
-                    <thead>
-                      <tr style={{ background: 'var(--surface-2)' }}>
-                        <Th>Apertura (broker)</Th>
-                        <Th>Cierre (broker)</Th>
-                        <Th>Par</Th>
-                        <Th>Tipo</Th>
-                        <Th className="text-right">Lotes</Th>
-                        <Th className="text-right">PnL</Th>
-                        <Th></Th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {extracted.map((row, i) => (
-                        <tr key={i} style={{ borderTop: '1px solid var(--border)' }}>
-                          <Td>
-                            <input
-                              type="datetime-local"
-                              value={row._openLocal}
-                              onChange={e => updateExtracted(i, '_openLocal', e.target.value)}
-                              className="px-1 py-0.5 text-xs font-mono rounded w-full"
-                              style={inlineInput}
-                            />
-                          </Td>
-                          <Td>
-                            <input
-                              type="datetime-local"
-                              value={row._closeLocal}
-                              onChange={e => updateExtracted(i, '_closeLocal', e.target.value)}
-                              className="px-1 py-0.5 text-xs font-mono rounded w-full"
-                              style={inlineInput}
-                            />
-                          </Td>
-                          <Td>
-                            <input
-                              type="text"
-                              value={row.pair}
-                              onChange={e => updateExtracted(i, 'pair', e.target.value.toUpperCase())}
-                              className="px-1 py-0.5 text-xs font-mono rounded uppercase"
-                              style={{ ...inlineInput, width: 80 }}
-                            />
-                          </Td>
-                          <Td>
-                            <select
-                              value={row.type}
-                              onChange={e => updateExtracted(i, 'type', e.target.value)}
-                              className="px-1 py-0.5 text-xs rounded"
-                              style={{ ...inlineInput, width: 72 }}
-                            >
-                              <option value="buy">Buy</option>
-                              <option value="sell">Sell</option>
-                            </select>
-                          </Td>
-                          <Td className="text-right">
-                            <input
-                              type="number"
-                              step="0.01"
-                              value={row.lots}
-                              onChange={e => updateExtracted(i, 'lots', e.target.value)}
-                              className="px-1 py-0.5 text-xs font-mono rounded text-right"
-                              style={{ ...inlineInput, width: 64 }}
-                            />
-                          </Td>
-                          <Td className="text-right">
-                            <input
-                              type="number"
-                              step="0.01"
-                              value={row.pnl}
-                              onChange={e => updateExtracted(i, 'pnl', e.target.value)}
-                              className="px-1 py-0.5 text-xs font-mono rounded text-right"
-                              style={{
-                                ...inlineInput,
-                                width: 80,
-                                color: Number(row.pnl) >= 0 ? 'var(--profit)' : 'var(--loss)'
-                              }}
-                            />
-                          </Td>
-                          <Td className="text-right">
-                            <button
-                              onClick={() => removeExtracted(i)}
-                              className="p-1.5 rounded hover:opacity-80"
-                              style={{ color: 'var(--loss)' }}
-                              title="Eliminar fila"
-                            >
-                              <Trash2 size={13} />
-                            </button>
-                          </Td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-
-                {/* Footer: add row + total */}
-                <div
-                  className="px-3 py-2 flex items-center justify-between gap-3"
-                  style={{ borderTop: '1px solid var(--border)', background: 'var(--surface-2)' }}
-                >
-                  <button
-                    onClick={addExtractedRow}
-                    className="flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-md"
-                    style={{ background: 'var(--surface)', border: '1px solid var(--border)', color: 'var(--text-dim)' }}
-                  >
-                    <Plus size={12} strokeWidth={2.5} />
-                    Agregar fila
-                  </button>
-                  <div className="flex items-center gap-2 text-xs font-mono">
-                    <span style={{ color: 'var(--text-dim)' }}>{extracted.length} ops · total:</span>
-                    <span className="font-semibold" style={{
-                      color: extracted.reduce((s, r) => s + (Number(r.pnl) || 0), 0) >= 0 ? 'var(--profit)' : 'var(--loss)'
-                    }}>
-                      {fmtMoney(extracted.reduce((s, r) => s + (Number(r.pnl) || 0), 0))}
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex gap-2">
-                <button
-                  onClick={reset}
-                  className="px-4 py-2.5 rounded-md text-sm"
-                  style={{ background: 'var(--surface)', border: '1px solid var(--border)', color: 'var(--text)' }}
-                >
-                  Cancelar
-                </button>
-                <button
-                  onClick={confirm}
-                  disabled={!extracted.length}
-                  className="flex-1 py-2.5 rounded-md text-sm font-semibold"
-                  style={{ background: 'var(--profit)', color: '#0a0a0c', opacity: extracted.length ? 1 : 0.5 }}
-                >
-                  Confirmar y agregar {extracted.length} operaci{extracted.length === 1 ? 'ón' : 'ones'}
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-    </Panel>
-  );
-}
-
 // ---------- Excel helpers ----------
 // Column order used for both export and import. Keeping it stable ensures
 // that an exported file can be re-imported without mapping issues.
 const EXCEL_COLUMNS = [
-  { key: 'openDate',  header: 'Apertura (broker)' },
-  { key: 'closeDate', header: 'Cierre (broker)'   },
-  { key: 'pair',      header: 'Par'               },
-  { key: 'type',      header: 'Tipo'              },
-  { key: 'lots',      header: 'Lotes'             },
-  { key: 'pnl',       header: 'PnL'               },
-  { key: 'notes',     header: 'Notas'             },
+  { key: 'openDate',     header: 'Apertura'         },
+  { key: 'closeDate',    header: 'Cierre'           },
+  { key: 'pair',         header: 'Par'              },
+  { key: 'type',         header: 'Tipo'             },
+  { key: 'lots',         header: 'Lotes'            },
+  { key: 'pnl',          header: 'PnL'              },
+  { key: 'accountValue', header: 'Valor Cuenta'     },
+  { key: 'tz',           header: 'Timezone (GMT)'   },
+  { key: 'notes',        header: 'Notas'            },
 ];
 
-// Export every trade to an .xlsx file. Dates are written in broker local time
-// (matching what the user sees in MT5) to keep the round-trip lossless.
-const exportToExcel = (trades, brokerOffset = 0, filename = null) => {
-  const rows = trades.map(t => ({
-    'Apertura (broker)': utcToBrokerLocalInput(t.openDate,  brokerOffset).replace('T', ' '),
-    'Cierre (broker)':   utcToBrokerLocalInput(t.closeDate, brokerOffset).replace('T', ' '),
-    'Par':   t.pair || '',
-    'Tipo':  t.type === 'sell' ? 'sell' : 'buy',
-    'Lotes': Number(t.lots) || 0,
-    'PnL':   Number(t.pnl)  || 0,
-    'Notas': t.notes || '',
-  }));
+// Export every trade to an .xlsx file. Dates are written in each trade's own timezone,
+// matching what the user originally entered (so the round-trip is lossless).
+const exportToExcel = (trades, defaultTimezone = 0, filename = null) => {
+  const rows = trades.map(t => {
+    const tz = tradeTz(t, defaultTimezone);
+    return {
+      'Apertura':       utcToTzLocalInput(t.openDate,  tz).replace('T', ' '),
+      'Cierre':         utcToTzLocalInput(t.closeDate, tz).replace('T', ' '),
+      'Par':            t.pair || '',
+      'Tipo':           t.type === 'sell' ? 'sell' : 'buy',
+      'Lotes':          Number(t.lots) || 0,
+      'PnL':            Number(t.pnl)  || 0,
+      'Valor Cuenta':   tradeAccountValue(t),
+      'Timezone (GMT)': tz,
+      'Notas':          t.notes || '',
+    };
+  });
 
   const ws = XLSX.utils.json_to_sheet(rows, { header: EXCEL_COLUMNS.map(c => c.header) });
 
-  // Nice column widths
+  // Nice column widths (matches header order)
   ws['!cols'] = [
-    { wch: 20 }, { wch: 20 }, { wch: 10 }, { wch: 8 },
-    { wch: 8 },  { wch: 12 }, { wch: 40 },
+    { wch: 18 }, { wch: 18 }, { wch: 10 }, { wch: 8 },
+    { wch: 8 },  { wch: 12 }, { wch: 14 }, { wch: 14 }, { wch: 40 },
   ];
 
   const wb = XLSX.utils.book_new();
@@ -1203,7 +1172,7 @@ const exportToExcel = (trades, brokerOffset = 0, filename = null) => {
 
 // Parse one raw row (already in the shape {header: value}) into a trade object
 // in the editable format used by ExcelImporter.
-const parseExcelRow = (row, brokerOffset = 0) => {
+const parseExcelRow = (row, defaultTimezone = 0) => {
   // Header aliases so the import is tolerant to minor spelling variants
   const get = (aliases) => {
     for (const a of aliases) {
@@ -1214,13 +1183,15 @@ const parseExcelRow = (row, brokerOffset = 0) => {
     return undefined;
   };
 
-  const rawOpen  = get(['Apertura (broker)', 'Apertura', 'Open', 'Open Time', 'Fecha apertura']);
-  const rawClose = get(['Cierre (broker)',   'Cierre',   'Close', 'Close Time', 'Fecha cierre']);
-  const rawPair  = get(['Par', 'Symbol', 'Pair', 'Instrumento']);
-  const rawType  = get(['Tipo', 'Type', 'Direction']);
-  const rawLots  = get(['Lotes', 'Lots', 'Volumen', 'Volume', 'Size']);
-  const rawPnl   = get(['PnL', 'Profit', 'P/L', 'Net', 'Resultado']);
-  const rawNotes = get(['Notas', 'Notes', 'Comentario', 'Comment']);
+  const rawOpen     = get(['Apertura', 'Apertura (broker)', 'Open', 'Open Time', 'Fecha apertura']);
+  const rawClose    = get(['Cierre',   'Cierre (broker)',   'Close', 'Close Time', 'Fecha cierre']);
+  const rawPair     = get(['Par', 'Symbol', 'Pair', 'Instrumento']);
+  const rawType     = get(['Tipo', 'Type', 'Direction']);
+  const rawLots     = get(['Lotes', 'Lots', 'Volumen', 'Volume', 'Size']);
+  const rawPnl      = get(['PnL', 'Profit', 'P/L', 'Net', 'Resultado']);
+  const rawAccount  = get(['Valor Cuenta', 'Account', 'Account Value', 'Capital', 'Cuenta']);
+  const rawTz       = get(['Timezone (GMT)', 'Timezone', 'TZ', 'GMT', 'Offset']);
+  const rawNotes    = get(['Notas', 'Notes', 'Comentario', 'Comment']);
 
   // Normalize date: accept "YYYY-MM-DD HH:MM", "YYYY-MM-DDTHH:MM", Excel date serial, or JS Date
   const normalizeDate = (v) => {
@@ -1240,22 +1211,33 @@ const parseExcelRow = (row, brokerOffset = 0) => {
     return s;
   };
 
+  // Parse a tz value that might be a number, "GMT+3", "+3", "3", etc.
+  const normalizeTz = (v) => {
+    if (v == null || v === '') return defaultTimezone;
+    if (typeof v === 'number') return v;
+    const s = String(v).trim().toUpperCase().replace('GMT', '').replace('UTC', '').replace(/^\+/, '');
+    const n = Number(s);
+    return Number.isFinite(n) ? n : defaultTimezone;
+  };
+
   const typeNorm = String(rawType || '').toLowerCase().trim();
   const type = (typeNorm.startsWith('s') || typeNorm === 'sell' || typeNorm === 'venta') ? 'sell' : 'buy';
 
   return {
-    _openLocal:  normalizeDate(rawOpen),
-    _closeLocal: normalizeDate(rawClose),
-    pair:  String(rawPair || '').toUpperCase().trim(),
+    _openLocal:   normalizeDate(rawOpen),
+    _closeLocal:  normalizeDate(rawClose),
+    pair:         String(rawPair || '').toUpperCase().trim(),
     type,
-    lots:  String(Number(rawLots) || 0),
-    pnl:   String(Number(rawPnl)  || 0),
-    notes: String(rawNotes || ''),
+    lots:         String(Number(rawLots) || 0),
+    pnl:          String(Number(rawPnl)  || 0),
+    accountValue: String(Number(rawAccount) || DEFAULT_ACCOUNT_VALUE),
+    tz:           String(normalizeTz(rawTz)),
+    notes:        String(rawNotes || ''),
   };
 };
 
 // ---------- Excel importer component ----------
-function ExcelImporter({ onAdd, brokerOffset = 0 }) {
+function ExcelImporter({ onAdd, defaultTimezone = 0 }) {
   const [rows, setRows] = useState(null);
   const [fileName, setFileName] = useState(null);
   const [error, setError] = useState(null);
@@ -1274,7 +1256,7 @@ function ExcelImporter({ onAdd, brokerOffset = 0 }) {
       if (!raw.length) throw new Error('No se encontraron filas con datos.');
 
       const parsed = raw
-        .map(r => parseExcelRow(r, brokerOffset))
+        .map(r => parseExcelRow(r, defaultTimezone))
         .filter(r => r.pair && r._openLocal && r._closeLocal);
 
       if (!parsed.length) throw new Error('No pude mapear ninguna fila. Revisá que el archivo tenga las columnas esperadas.');
@@ -1290,23 +1272,33 @@ function ExcelImporter({ onAdd, brokerOffset = 0 }) {
   const remove = (i) => setRows(rs => rs.filter((_, idx) => idx !== i));
 
   const addRow = () => {
-    const now = Date.now() + brokerOffset * 3600 * 1000;
-    const d = new Date(now);
-    const local = `${d.getUTCFullYear()}-${pad2(d.getUTCMonth()+1)}-${pad2(d.getUTCDate())}T${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
-    setRows(rs => [...rs, { _openLocal: local, _closeLocal: local, pair: 'EURUSD', type: 'buy', lots: '0.10', pnl: '0', notes: '' }]);
+    const local = nowTzLocalInput(defaultTimezone);
+    setRows(rs => [...rs, {
+      _openLocal: local, _closeLocal: local,
+      pair: 'EURUSD', type: 'buy',
+      lots: '0.10', pnl: '0',
+      accountValue: String(DEFAULT_ACCOUNT_VALUE),
+      tz: String(defaultTimezone),
+      notes: ''
+    }]);
   };
 
   const confirm = () => {
     if (!rows?.length) return;
-    const trades = rows.map(r => ({
-      openDate:  brokerLocalToUTC(r._openLocal,  brokerOffset),
-      closeDate: brokerLocalToUTC(r._closeLocal, brokerOffset),
-      pair:  r.pair.toUpperCase().trim(),
-      type:  r.type === 'sell' ? 'sell' : 'buy',
-      lots:  Number(r.lots) || 0,
-      pnl:   Number(r.pnl)  || 0,
-      notes: r.notes || '',
-    })).filter(t => t.pair);
+    const trades = rows.map(r => {
+      const tz = Number(r.tz) || 0;
+      return {
+        openDate:     tzLocalToUTC(r._openLocal,  tz),
+        closeDate:    tzLocalToUTC(r._closeLocal, tz),
+        pair:         r.pair.toUpperCase().trim(),
+        type:         r.type === 'sell' ? 'sell' : 'buy',
+        lots:         Number(r.lots) || 0,
+        pnl:          Number(r.pnl)  || 0,
+        accountValue: Number(r.accountValue) || DEFAULT_ACCOUNT_VALUE,
+        tz:           tz,
+        notes:        r.notes || '',
+      };
+    }).filter(t => t.pair);
     onAdd(trades);
     reset();
   };
@@ -1317,16 +1309,19 @@ function ExcelImporter({ onAdd, brokerOffset = 0 }) {
   };
 
   const downloadTemplate = () => {
+    const sampleTz = Number(defaultTimezone) || 0;
+    const nowIso = new Date().toISOString();
     const template = [
-      { openDate: new Date().toISOString(), closeDate: new Date().toISOString(), pair: 'EURUSD', type: 'buy', lots: 0.10, pnl: 0, notes: '' },
+      { openDate: nowIso, closeDate: nowIso, pair: 'EURUSD', type: 'buy',  lots: 0.10, pnl:  25.30, accountValue: 5000,  tz: sampleTz, notes: 'Ejemplo: setup en zona M' },
+      { openDate: nowIso, closeDate: nowIso, pair: 'GBPUSD', type: 'sell', lots: 0.20, pnl: -12.40, accountValue: 10000, tz: sampleTz, notes: '' },
     ];
-    exportToExcel(template, brokerOffset, 'trading-journal-plantilla.xlsx');
+    exportToExcel(template, sampleTz, 'trading-journal-plantilla.xlsx');
   };
 
   return (
     <Panel
       title="Importar desde Excel / CSV"
-      subtitle={`Subí un .xlsx o .csv con tus operaciones. Los horarios se interpretan como hora del broker (${offsetLabel(brokerOffset)}).`}
+      subtitle={`Subí un .xlsx o .csv con tus operaciones. Por defecto se asume timezone ${offsetLabel(defaultTimezone)}, pero cada fila puede traer su propia TZ y valor de cuenta.`}
     >
       {!rows ? (
         <div className="space-y-3">
@@ -1348,7 +1343,7 @@ function ExcelImporter({ onAdd, brokerOffset = 0 }) {
           </div>
 
           <div className="flex items-center justify-between gap-2 text-xs" style={{ color: 'var(--text-dim)' }}>
-            <span>¿No sabés qué columnas usar? Descargá la plantilla vacía:</span>
+            <span>¿No sabés qué columnas usar? Descargá la plantilla con ejemplos:</span>
             <button onClick={downloadTemplate} className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs" style={{ background: 'var(--glass-bg)', border: '1px solid var(--glass-border)', color: 'var(--text)' }}>
               <Download size={12} /> Plantilla
             </button>
@@ -1357,9 +1352,14 @@ function ExcelImporter({ onAdd, brokerOffset = 0 }) {
           <div className="rounded-md p-3 text-xs" style={{ background: 'rgba(212,175,55,0.06)', border: '1px solid rgba(212,175,55,0.18)', color: 'var(--text-dim)' }}>
             <div className="font-medium mb-1" style={{ color: 'var(--accent)' }}>Columnas reconocidas</div>
             <div className="font-mono text-[11px]">
-              Apertura (broker) · Cierre (broker) · Par · Tipo · Lotes · PnL · Notas
+              Apertura · Cierre · Par · Tipo · Lotes · PnL · Valor Cuenta · Timezone (GMT) · Notas
             </div>
-            <div className="mt-1.5">También acepta variantes en inglés: Open / Close / Symbol / Type / Volume / Profit.</div>
+            <div className="mt-1.5">
+              <strong style={{ color: 'var(--text-dim)' }}>Valor Cuenta</strong> y <strong style={{ color: 'var(--text-dim)' }}>Timezone (GMT)</strong> son opcionales: si faltan se usa{' '}
+              <span className="font-mono">{fmtMoney(DEFAULT_ACCOUNT_VALUE)}</span> y{' '}
+              <span className="font-mono">{offsetLabel(defaultTimezone)}</span>.
+            </div>
+            <div className="mt-1.5">También acepta variantes en inglés: Open / Close / Symbol / Type / Volume / Profit / Account / TZ.</div>
           </div>
 
           {error && (
@@ -1378,39 +1378,63 @@ function ExcelImporter({ onAdd, brokerOffset = 0 }) {
 
           <div className="glass-panel rounded-xl overflow-hidden">
             <div className="overflow-x-auto">
-              <table className="w-full text-xs" style={{ minWidth: 780 }}>
+              <table className="w-full text-xs" style={{ minWidth: 1080 }}>
                 <thead>
                   <tr style={{ background: 'rgba(255,255,255,0.03)' }}>
-                    <Th>Apertura (broker)</Th>
-                    <Th>Cierre (broker)</Th>
+                    <Th>Apertura</Th>
+                    <Th>Cierre</Th>
                     <Th>Par</Th>
                     <Th>Tipo</Th>
                     <Th className="text-right">Lotes</Th>
                     <Th className="text-right">PnL</Th>
+                    <Th className="text-right">Valor cuenta</Th>
+                    <Th>TZ</Th>
+                    <Th className="text-right">%</Th>
                     <Th></Th>
                   </tr>
                 </thead>
                 <tbody>
-                  {rows.map((row, i) => (
-                    <tr key={i} style={{ borderTop: '1px solid var(--border)' }}>
-                      <Td><input type="datetime-local" value={row._openLocal}  onChange={e => update(i, '_openLocal',  e.target.value)} className="px-1 py-0.5 text-xs font-mono rounded w-full" style={inlineInput} /></Td>
-                      <Td><input type="datetime-local" value={row._closeLocal} onChange={e => update(i, '_closeLocal', e.target.value)} className="px-1 py-0.5 text-xs font-mono rounded w-full" style={inlineInput} /></Td>
-                      <Td><input type="text" value={row.pair} onChange={e => update(i, 'pair', e.target.value.toUpperCase())} className="px-1 py-0.5 text-xs font-mono rounded uppercase" style={{ ...inlineInput, width: 80 }} /></Td>
-                      <Td>
-                        <select value={row.type} onChange={e => update(i, 'type', e.target.value)} className="px-1 py-0.5 text-xs rounded" style={{ ...inlineInput, width: 72 }}>
-                          <option value="buy">Buy</option>
-                          <option value="sell">Sell</option>
-                        </select>
-                      </Td>
-                      <Td className="text-right"><input type="number" step="0.01" value={row.lots} onChange={e => update(i, 'lots', e.target.value)} className="px-1 py-0.5 text-xs font-mono rounded text-right" style={{ ...inlineInput, width: 64 }} /></Td>
-                      <Td className="text-right"><input type="number" step="0.01" value={row.pnl} onChange={e => update(i, 'pnl', e.target.value)} className="px-1 py-0.5 text-xs font-mono rounded text-right" style={{ ...inlineInput, width: 80, color: Number(row.pnl) >= 0 ? 'var(--profit)' : 'var(--loss)' }} /></Td>
-                      <Td className="text-right">
-                        <button onClick={() => remove(i)} className="p-1.5 rounded hover:opacity-80" style={{ color: 'var(--loss)' }} title="Eliminar fila">
-                          <Trash2 size={13} />
-                        </button>
-                      </Td>
-                    </tr>
-                  ))}
+                  {rows.map((row, i) => {
+                    const av = Number(row.accountValue);
+                    const pnl = Number(row.pnl);
+                    const pct = (av > 0) ? (pnl / av * 100) : 0;
+                    return (
+                      <tr key={i} style={{ borderTop: '1px solid var(--border)' }}>
+                        <Td><input type="datetime-local" value={row._openLocal}  onChange={e => update(i, '_openLocal',  e.target.value)} className="px-1 py-0.5 text-xs font-mono rounded w-full" style={inlineInput} /></Td>
+                        <Td><input type="datetime-local" value={row._closeLocal} onChange={e => update(i, '_closeLocal', e.target.value)} className="px-1 py-0.5 text-xs font-mono rounded w-full" style={inlineInput} /></Td>
+                        <Td><input type="text" value={row.pair} onChange={e => update(i, 'pair', e.target.value.toUpperCase())} className="px-1 py-0.5 text-xs font-mono rounded uppercase" style={{ ...inlineInput, width: 80 }} /></Td>
+                        <Td>
+                          <select value={row.type} onChange={e => update(i, 'type', e.target.value)} className="px-1 py-0.5 text-xs rounded" style={{ ...inlineInput, width: 72 }}>
+                            <option value="buy">Buy</option>
+                            <option value="sell">Sell</option>
+                          </select>
+                        </Td>
+                        <Td className="text-right"><input type="number" step="0.01" value={row.lots} onChange={e => update(i, 'lots', e.target.value)} className="px-1 py-0.5 text-xs font-mono rounded text-right" style={{ ...inlineInput, width: 64 }} /></Td>
+                        <Td className="text-right"><input type="number" step="0.01" value={row.pnl} onChange={e => update(i, 'pnl', e.target.value)} className="px-1 py-0.5 text-xs font-mono rounded text-right" style={{ ...inlineInput, width: 80, color: pnl >= 0 ? 'var(--profit)' : 'var(--loss)' }} /></Td>
+                        <Td className="text-right"><input type="number" step="1" min="0" value={row.accountValue} onChange={e => update(i, 'accountValue', e.target.value)} className="px-1 py-0.5 text-xs font-mono rounded text-right" style={{ ...inlineInput, width: 96 }} /></Td>
+                        <Td>
+                          <select value={row.tz} onChange={e => update(i, 'tz', e.target.value)} className="px-1 py-0.5 text-xs rounded font-mono" style={{ ...inlineInput, width: 72 }}>
+                            {TZ_PRESETS.some(p => String(p.v) === String(row.tz)) ? null : (
+                              <option value={row.tz}>{offsetLabel(row.tz)}</option>
+                            )}
+                            {TZ_PRESETS.map(p => (
+                              <option key={p.v} value={p.v}>{offsetLabel(p.v)}</option>
+                            ))}
+                          </select>
+                        </Td>
+                        <Td className="text-right">
+                          <span className="font-mono text-xs font-semibold" style={{ color: pct >= 0 ? 'var(--profit)' : 'var(--loss)' }}>
+                            {av > 0 ? fmtPct(pct) : '—'}
+                          </span>
+                        </Td>
+                        <Td className="text-right">
+                          <button onClick={() => remove(i)} className="p-1.5 rounded hover:opacity-80" style={{ color: 'var(--loss)' }} title="Eliminar fila">
+                            <Trash2 size={13} />
+                          </button>
+                        </Td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -1418,10 +1442,25 @@ function ExcelImporter({ onAdd, brokerOffset = 0 }) {
               <button onClick={addRow} className="flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-md" style={{ background: 'var(--glass-bg)', border: '1px solid var(--glass-border)', color: 'var(--text-dim)' }}>
                 <Plus size={12} strokeWidth={2.5} /> Agregar fila
               </button>
-              <div className="flex items-center gap-2 text-xs font-mono">
-                <span style={{ color: 'var(--text-dim)' }}>{rows.length} ops · total:</span>
+              <div className="flex items-center gap-3 text-xs font-mono">
+                <span style={{ color: 'var(--text-dim)' }}>{rows.length} ops</span>
+                <span>·</span>
+                <span style={{ color: 'var(--text-dim)' }}>total $:</span>
                 <span className="font-semibold" style={{ color: rows.reduce((s, r) => s + (Number(r.pnl) || 0), 0) >= 0 ? 'var(--profit)' : 'var(--loss)' }}>
                   {fmtMoney(rows.reduce((s, r) => s + (Number(r.pnl) || 0), 0))}
+                </span>
+                <span>·</span>
+                <span style={{ color: 'var(--text-dim)' }}>total %:</span>
+                <span className="font-semibold" style={{
+                  color: rows.reduce((s, r) => {
+                    const av = Number(r.accountValue); const pnl = Number(r.pnl) || 0;
+                    return s + (av > 0 ? pnl / av * 100 : 0);
+                  }, 0) >= 0 ? 'var(--profit)' : 'var(--loss)'
+                }}>
+                  {fmtPct(rows.reduce((s, r) => {
+                    const av = Number(r.accountValue); const pnl = Number(r.pnl) || 0;
+                    return s + (av > 0 ? pnl / av * 100 : 0);
+                  }, 0))}
                 </span>
               </div>
             </div>
@@ -1446,12 +1485,12 @@ function TimeAnalysis({ trades, cur }) {
   const m = useMemo(() => {
     if (!trades.length) return null;
 
-    // by hour (local browser hour)
-    const byHour = Array.from({ length: 24 }, (_, h) => ({ hour: h, pnl: 0, count: 0, wins: 0 }));
+    // by hour (local browser hour) — accumulates both pct and pnl
+    const byHour = Array.from({ length: 24 }, (_, h) => ({ hour: h, pct: 0, pnl: 0, count: 0, wins: 0 }));
     // by day-of-week, Monday-first (0=Mon..6=Sun)
-    const byDow = Array.from({ length: 7 }, (_, i) => ({ dow: i, pnl: 0, count: 0, wins: 0 }));
+    const byDow = Array.from({ length: 7 }, (_, i) => ({ dow: i, pct: 0, pnl: 0, count: 0, wins: 0 }));
     // heat[dow][hour]
-    const heat = Array.from({ length: 7 }, () => Array.from({ length: 24 }, () => ({ pnl: 0, count: 0, wins: 0 })));
+    const heat = Array.from({ length: 7 }, () => Array.from({ length: 24 }, () => ({ pct: 0, pnl: 0, count: 0, wins: 0 })));
 
     // first trade of local day
     const byDay = {};
@@ -1462,6 +1501,7 @@ function TimeAnalysis({ trades, cur }) {
       }
     });
     const firsts = Object.values(byDay);
+    const firstPct = firsts.reduce((s, t) => s + pctOf(t), 0);
     const firstPnl = firsts.reduce((s, t) => s + (Number(t.pnl) || 0), 0);
     const firstWins = firsts.filter(t => Number(t.pnl) > 0).length;
 
@@ -1472,34 +1512,37 @@ function TimeAnalysis({ trades, cur }) {
       const open = new Date(t.openDate);
       const close = new Date(t.closeDate);
       const pnl = Number(t.pnl) || 0;
+      const pct = pctOf(t);
       const isWin = pnl > 0 ? 1 : 0;
       const h = open.getHours();
       const dow = jsDayToMonFirst(open.getDay());
 
-      byHour[h].pnl += pnl; byHour[h].count += 1; byHour[h].wins += isWin;
-      byDow[dow].pnl += pnl; byDow[dow].count += 1; byDow[dow].wins += isWin;
-      heat[dow][h].pnl += pnl; heat[dow][h].count += 1; heat[dow][h].wins += isWin;
+      byHour[h].pct += pct; byHour[h].pnl += pnl; byHour[h].count += 1; byHour[h].wins += isWin;
+      byDow[dow].pct += pct; byDow[dow].pnl += pnl; byDow[dow].count += 1; byDow[dow].wins += isWin;
+      heat[dow][h].pct += pct; heat[dow][h].pnl += pnl; heat[dow][h].count += 1; heat[dow][h].wins += isWin;
 
       const hold = close - open;
       if (hold > 0) { totalHold += hold; holdCount += 1; }
     });
 
     const activeHours = byHour.filter(x => x.count > 0);
-    const bestHour = activeHours.reduce((b, x) => !b || x.pnl > b.pnl ? x : b, null);
-    const worstHour = activeHours.reduce((w, x) => !w || x.pnl < w.pnl ? x : w, null);
+    // "Best/worst" rank by % since cross-account comparisons need normalised returns.
+    const bestHour = activeHours.reduce((b, x) => !b || x.pct > b.pct ? x : b, null);
+    const worstHour = activeHours.reduce((w, x) => !w || x.pct < w.pct ? x : w, null);
 
     const activeDow = byDow.filter(x => x.count > 0);
-    const bestDow = activeDow.reduce((b, x) => !b || x.pnl > b.pnl ? x : b, null);
-    const worstDow = activeDow.reduce((w, x) => !w || x.pnl < w.pnl ? x : w, null);
+    const bestDow = activeDow.reduce((b, x) => !b || x.pct > b.pct ? x : b, null);
+    const worstDow = activeDow.reduce((w, x) => !w || x.pct < w.pct ? x : w, null);
 
-    const heatMaxAbs = Math.max(1, ...heat.flat().map(c => Math.abs(c.pnl)));
+    const heatMaxAbs = Math.max(0.01, ...heat.flat().map(c => Math.abs(c.pct)));
 
     return {
       byHour, byDow, heat, heatMaxAbs,
       bestHour, worstHour, bestDow, worstDow,
-      firstAvg: firsts.length ? firstPnl / firsts.length : 0,
+      firstAvgPct: firsts.length ? firstPct / firsts.length : 0,
+      firstAvgPnl: firsts.length ? firstPnl / firsts.length : 0,
       firstWr: firsts.length ? (firstWins / firsts.length) * 100 : 0,
-      firstTotal: firstPnl, firstCount: firsts.length,
+      firstTotalPct: firstPct, firstCount: firsts.length,
       avgHold: holdCount ? totalHold / holdCount : 0
     };
   }, [trades]);
@@ -1511,7 +1554,7 @@ function TimeAnalysis({ trades, cur }) {
       <div className="flex items-center gap-2 mt-2 mb-1">
         <Clock size={16} style={{ color: 'var(--accent)' }} />
         <h2 className="font-display text-xl" style={{ color: 'var(--text)' }}>Análisis temporal</h2>
-        <span className="text-xs" style={{ color: 'var(--text-dim)' }}>· horas en tu zona local</span>
+        <span className="text-xs" style={{ color: 'var(--text-dim)' }}>· horas en tu zona local · ranking por %</span>
       </div>
 
       {/* Summary cards */}
@@ -1520,36 +1563,36 @@ function TimeAnalysis({ trades, cur }) {
           label="Mejor hora"
           icon={Sun}
           value={m.bestHour ? `${pad2(m.bestHour.hour)}:00` : '—'}
-          sub={m.bestHour ? fmtMoney(m.bestHour.pnl, cur) : ''}
+          sub={m.bestHour ? `${fmtPct(m.bestHour.pct)} · ${fmtMoney(m.bestHour.pnl, cur)}` : ''}
           tone="pos"
         />
         <TimeCard
           label="Peor hora"
           icon={Moon}
           value={m.worstHour ? `${pad2(m.worstHour.hour)}:00` : '—'}
-          sub={m.worstHour ? fmtMoney(m.worstHour.pnl, cur) : ''}
+          sub={m.worstHour ? `${fmtPct(m.worstHour.pct)} · ${fmtMoney(m.worstHour.pnl, cur)}` : ''}
           tone="neg"
         />
         <TimeCard
           label="Mejor día"
           icon={CalendarIcon}
           value={m.bestDow ? DOW_LABELS_SHORT[m.bestDow.dow] : '—'}
-          sub={m.bestDow ? fmtMoney(m.bestDow.pnl, cur) : ''}
+          sub={m.bestDow ? `${fmtPct(m.bestDow.pct)} · ${fmtMoney(m.bestDow.pnl, cur)}` : ''}
           tone="pos"
         />
         <TimeCard
           label="Peor día"
           icon={CalendarIcon}
           value={m.worstDow ? DOW_LABELS_SHORT[m.worstDow.dow] : '—'}
-          sub={m.worstDow ? fmtMoney(m.worstDow.pnl, cur) : ''}
+          sub={m.worstDow ? `${fmtPct(m.worstDow.pct)} · ${fmtMoney(m.worstDow.pnl, cur)}` : ''}
           tone="neg"
         />
         <TimeCard
           label="1er trade del día"
           icon={Target}
-          value={fmtMoney(m.firstAvg, cur)}
-          sub={`${m.firstWr.toFixed(0)}% wr · ${m.firstCount} días`}
-          tone={m.firstAvg >= 0 ? 'pos' : 'neg'}
+          value={fmtPct(m.firstAvgPct)}
+          sub={`${m.firstWr.toFixed(0)}% wr · ${m.firstCount} días · ${fmtMoney(m.firstAvgPnl, cur)} avg`}
+          tone={m.firstAvgPct >= 0 ? 'pos' : 'neg'}
         />
         <TimeCard
           label="Hold promedio"
@@ -1561,18 +1604,18 @@ function TimeAnalysis({ trades, cur }) {
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        {/* Day of week bars */}
-        <Panel title="PnL por día de la semana" subtitle="Rendimiento agregado según día">
+        {/* Day of week bars — % */}
+        <Panel title="Rendimiento por día de la semana" subtitle="% acumulado según día (apertura, hora local)">
           <div className="h-56">
             <ResponsiveContainer>
               <BarChart data={m.byDow.map(d => ({ ...d, name: DOW_LABELS_SHORT[d.dow] }))} margin={{ top: 10, right: 8, left: -10, bottom: 0 }}>
                 <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" opacity={0.35} />
                 <XAxis dataKey="name" stroke="var(--text-faint)" tick={{ fill: 'var(--text-faint)', fontSize: 11, fontFamily: 'JetBrains Mono' }} />
-                <YAxis stroke="var(--text-faint)" tick={{ fill: 'var(--text-faint)', fontSize: 11, fontFamily: 'JetBrains Mono' }} width={55} />
+                <YAxis stroke="var(--text-faint)" tick={{ fill: 'var(--text-faint)', fontSize: 11, fontFamily: 'JetBrains Mono' }} width={55} tickFormatter={(v) => v.toFixed(1) + '%'} />
                 <Tooltip content={<DowTip cur={cur} />} />
-                <Bar dataKey="pnl" radius={[4, 4, 0, 0]}>
+                <Bar dataKey="pct" radius={[4, 4, 0, 0]}>
                   {m.byDow.map((d, i) => (
-                    <Cell key={i} fill={d.pnl >= 0 ? 'var(--profit)' : 'var(--loss)'} />
+                    <Cell key={i} fill={d.pct >= 0 ? 'var(--profit)' : 'var(--loss)'} />
                   ))}
                 </Bar>
               </BarChart>
@@ -1580,8 +1623,8 @@ function TimeAnalysis({ trades, cur }) {
           </div>
         </Panel>
 
-        {/* Hour of day bars */}
-        <Panel title="PnL por hora del día" subtitle="Agrupado por hora de apertura (local)">
+        {/* Hour of day bars — % */}
+        <Panel title="Rendimiento por hora del día" subtitle="% acumulado por hora de apertura (local)">
           <div className="h-56">
             <ResponsiveContainer>
               <BarChart data={m.byHour} margin={{ top: 10, right: 8, left: -10, bottom: 0 }}>
@@ -1593,11 +1636,11 @@ function TimeAnalysis({ trades, cur }) {
                   tickFormatter={h => (h % 3 === 0 ? pad2(h) : '')}
                   interval={0}
                 />
-                <YAxis stroke="var(--text-faint)" tick={{ fill: 'var(--text-faint)', fontSize: 11, fontFamily: 'JetBrains Mono' }} width={55} />
+                <YAxis stroke="var(--text-faint)" tick={{ fill: 'var(--text-faint)', fontSize: 11, fontFamily: 'JetBrains Mono' }} width={55} tickFormatter={(v) => v.toFixed(1) + '%'} />
                 <Tooltip content={<HourTip cur={cur} />} />
-                <Bar dataKey="pnl" radius={[3, 3, 0, 0]}>
+                <Bar dataKey="pct" radius={[3, 3, 0, 0]}>
                   {m.byHour.map((d, i) => (
-                    <Cell key={i} fill={d.count === 0 ? 'var(--surface-2)' : (d.pnl >= 0 ? 'var(--profit)' : 'var(--loss)')} />
+                    <Cell key={i} fill={d.count === 0 ? 'var(--surface-2)' : (d.pct >= 0 ? 'var(--profit)' : 'var(--loss)')} />
                   ))}
                 </Bar>
               </BarChart>
@@ -1606,8 +1649,8 @@ function TimeAnalysis({ trades, cur }) {
         </Panel>
       </div>
 
-      {/* Heatmap */}
-      <Panel title="Mapa de calor · día × hora" subtitle="Intensidad según PnL acumulado en esa franja. Pasá el mouse para ver detalle.">
+      {/* Heatmap — intensity by % */}
+      <Panel title="Mapa de calor · día × hora" subtitle="Intensidad según % acumulado en esa franja. Pasá el mouse para ver detalle.">
         <div className="overflow-x-auto -mx-1 px-1">
           <div style={{ minWidth: 640 }}>
             {/* Hour header */}
@@ -1625,14 +1668,14 @@ function TimeAnalysis({ trades, cur }) {
                 {Array.from({ length: 24 }, (_, h) => {
                   const cell = m.heat[dow][h];
                   const has = cell.count > 0;
-                  const intensity = has ? Math.min(1, Math.abs(cell.pnl) / m.heatMaxAbs) : 0;
+                  const intensity = has ? Math.min(1, Math.abs(cell.pct) / m.heatMaxAbs) : 0;
                   const bg = has
-                    ? (cell.pnl >= 0
+                    ? (cell.pct >= 0
                       ? `rgba(74, 222, 128, ${0.18 + intensity * 0.6})`
                       : `rgba(248, 113, 113, ${0.18 + intensity * 0.6})`)
                     : 'var(--surface-2)';
                   const tooltip = has
-                    ? `${DOW_LABELS_SHORT[dow]} ${pad2(h)}:00 · ${fmtMoney(cell.pnl, cur)} · ${cell.count} op${cell.count !== 1 ? 's' : ''} · ${((cell.wins / cell.count) * 100).toFixed(0)}% wr`
+                    ? `${DOW_LABELS_SHORT[dow]} ${pad2(h)}:00 · ${fmtPct(cell.pct)} (${fmtMoney(cell.pnl, cur)}) · ${cell.count} op${cell.count !== 1 ? 's' : ''} · ${((cell.wins / cell.count) * 100).toFixed(0)}% wr`
                     : `${DOW_LABELS_SHORT[dow]} ${pad2(h)}:00 · sin operaciones`;
                   return (
                     <div
@@ -1654,7 +1697,7 @@ function TimeAnalysis({ trades, cur }) {
             <div className="flex items-center gap-3 mt-4 text-[10px]" style={{ color: 'var(--text-faint)' }}>
               <div className="flex items-center gap-1">
                 <div className="w-3 h-3 rounded-sm" style={{ background: 'rgba(248,113,113,0.7)' }} />
-                <span>Pérdida</span>
+                <span>% negativo</span>
               </div>
               <div className="flex items-center gap-1">
                 <div className="w-3 h-3 rounded-sm" style={{ background: 'var(--surface-2)', border: '1px solid var(--border)' }} />
@@ -1662,7 +1705,7 @@ function TimeAnalysis({ trades, cur }) {
               </div>
               <div className="flex items-center gap-1">
                 <div className="w-3 h-3 rounded-sm" style={{ background: 'rgba(74,222,128,0.7)' }} />
-                <span>Ganancia</span>
+                <span>% positivo</span>
               </div>
             </div>
           </div>
@@ -1700,7 +1743,8 @@ function HourTip({ active, payload, cur }) {
   return (
     <div className="glass rounded-lg px-3 py-2 text-xs font-mono">
       <div style={{ color: 'var(--text)' }}>{pad2(p.hour)}:00</div>
-      <div style={{ color: p.pnl >= 0 ? 'var(--profit)' : 'var(--loss)' }}>{fmtMoney(p.pnl, cur)}</div>
+      <div style={{ color: p.pct >= 0 ? 'var(--profit)' : 'var(--loss)' }}>{fmtPct(p.pct)}</div>
+      <div style={{ color: 'var(--text-faint)' }}>{fmtMoney(p.pnl, cur)}</div>
       <div style={{ color: 'var(--text-dim)' }}>{p.count} ops · {wr}% wr</div>
     </div>
   );
@@ -1720,7 +1764,8 @@ function DowTip({ active, payload, cur }) {
   return (
     <div className="glass rounded-lg px-3 py-2 text-xs font-mono">
       <div style={{ color: 'var(--text)' }}>{DOW_LABELS_LONG[p.dow]}</div>
-      <div style={{ color: p.pnl >= 0 ? 'var(--profit)' : 'var(--loss)' }}>{fmtMoney(p.pnl, cur)}</div>
+      <div style={{ color: p.pct >= 0 ? 'var(--profit)' : 'var(--loss)' }}>{fmtPct(p.pct)}</div>
+      <div style={{ color: 'var(--text-faint)' }}>{fmtMoney(p.pnl, cur)}</div>
       <div style={{ color: 'var(--text-dim)' }}>{p.count} ops · {wr}% wr</div>
     </div>
   );
@@ -1731,11 +1776,14 @@ function CalendarView({ data }) {
   const [cursor, setCursor] = useState(new Date());
   const [selectedDay, setSelectedDay] = useState(null);
 
+  const cur = data.settings.currency;
+
   const byDay = useMemo(() => {
     const m = {};
     data.trades.forEach(t => {
       const k = dayKey(t.closeDate);
-      if (!m[k]) m[k] = { pnl: 0, count: 0, trades: [] };
+      if (!m[k]) m[k] = { pct: 0, pnl: 0, count: 0, trades: [] };
+      m[k].pct += pctOf(t);
       m[k].pnl += Number(t.pnl) || 0;
       m[k].count += 1;
       m[k].trades.push(t);
@@ -1755,17 +1803,17 @@ function CalendarView({ data }) {
   for (let d = 1; d <= daysInMonth; d++) cells.push(d);
   while (cells.length % 7 !== 0) cells.push(null);
 
-  const monthPnl = Object.entries(byDay)
-    .filter(([k]) => k.startsWith(`${year}-${String(month + 1).padStart(2, '0')}`))
-    .reduce((s, [, v]) => s + v.pnl, 0);
-  const monthCount = Object.entries(byDay)
-    .filter(([k]) => k.startsWith(`${year}-${String(month + 1).padStart(2, '0')}`))
-    .reduce((s, [, v]) => s + v.count, 0);
+  const monthEntries = Object.entries(byDay)
+    .filter(([k]) => k.startsWith(`${year}-${String(month + 1).padStart(2, '0')}`));
+  const monthPct = monthEntries.reduce((s, [, v]) => s + v.pct, 0);
+  const monthPnl = monthEntries.reduce((s, [, v]) => s + v.pnl, 0);
+  const monthCount = monthEntries.reduce((s, [, v]) => s + v.count, 0);
 
   const prev = () => setCursor(new Date(year, month - 1, 1));
   const next = () => setCursor(new Date(year, month + 1, 1));
 
-  const maxAbs = Math.max(1, ...Object.values(byDay).map(v => Math.abs(v.pnl)));
+  // Intensity is driven by % (the cross-account-comparable metric).
+  const maxAbsPct = Math.max(0.01, ...Object.values(byDay).map(v => Math.abs(v.pct)));
 
   const monthName = cursor.toLocaleDateString('es-AR', { month: 'long', year: 'numeric' });
   const weekDays = ['Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb', 'Dom'];
@@ -1773,11 +1821,15 @@ function CalendarView({ data }) {
   return (
     <div className="space-y-4">
       <Panel>
-        <div className="flex items-center justify-between mb-4">
+        <div className="flex items-center justify-between mb-4 gap-3 flex-wrap">
           <div>
             <h2 className="font-display text-xl capitalize leading-tight" style={{ color: 'var(--text)' }}>{monthName}</h2>
-            <p className="text-xs mt-0.5 font-mono" style={{ color: 'var(--text-dim)' }}>
-              <span style={{ color: monthPnl >= 0 ? 'var(--profit)' : 'var(--loss)' }}>{fmtMoney(monthPnl)}</span> · {monthCount} ops
+            <p className="text-xs mt-1 font-mono flex flex-wrap items-center gap-x-2" style={{ color: 'var(--text-dim)' }}>
+              <span className="font-semibold" style={{ color: monthPct >= 0 ? 'var(--profit)' : 'var(--loss)' }}>{fmtPct(monthPct)}</span>
+              <span style={{ color: 'var(--text-faint)' }}>·</span>
+              <span style={{ color: monthPnl >= 0 ? 'var(--profit)' : 'var(--loss)' }}>{fmtMoney(monthPnl, cur)}</span>
+              <span style={{ color: 'var(--text-faint)' }}>·</span>
+              <span>{monthCount} ops</span>
             </p>
           </div>
           <div className="flex gap-1">
@@ -1800,16 +1852,20 @@ function CalendarView({ data }) {
             const info = byDay[k];
             const isToday = k === dayKey(new Date());
             const isSelected = selectedDay === k;
-            const intensity = info ? Math.min(1, Math.abs(info.pnl) / maxAbs) : 0;
+            const intensity = info ? Math.min(1, Math.abs(info.pct) / maxAbsPct) : 0;
             const bg = info
-              ? (info.pnl >= 0
-                ? `rgba(74, 222, 128, ${0.12 + intensity * 0.35})`
-                : `rgba(248, 113, 113, ${0.12 + intensity * 0.35})`)
+              ? (info.pct >= 0
+                ? `rgba(74, 222, 128, ${0.12 + intensity * 0.45})`
+                : `rgba(248, 113, 113, ${0.12 + intensity * 0.45})`)
               : 'var(--surface)';
+            const tooltip = info
+              ? `${k} · ${fmtPct(info.pct)} · ${fmtMoney(info.pnl, cur)} · ${info.count} op${info.count !== 1 ? 's' : ''}`
+              : '';
             return (
               <button
                 key={i}
                 onClick={() => info && setSelectedDay(k === selectedDay ? null : k)}
+                title={tooltip}
                 className="aspect-square rounded-md p-1.5 flex flex-col justify-between text-left transition-all relative"
                 style={{
                   background: bg,
@@ -1820,10 +1876,12 @@ function CalendarView({ data }) {
                 <div className="text-xs font-medium" style={{ color: isToday ? 'var(--accent)' : 'var(--text)' }}>{d}</div>
                 {info && (
                   <div>
-                    <div className="font-mono text-[10px] leading-none font-semibold" style={{ color: info.pnl >= 0 ? 'var(--profit)' : 'var(--loss)' }}>
-                      {(info.pnl >= 0 ? '+' : '') + info.pnl.toFixed(0)}
+                    <div className="font-mono text-[10px] leading-none font-semibold" style={{ color: info.pct >= 0 ? 'var(--profit)' : 'var(--loss)' }}>
+                      {fmtPctCompact(info.pct)}
                     </div>
-                    <div className="text-[9px] mt-0.5" style={{ color: 'var(--text-faint)' }}>{info.count} op{info.count !== 1 ? 's' : ''}</div>
+                    <div className="text-[9px] mt-0.5 font-mono" style={{ color: 'var(--text-faint)' }}>
+                      {info.count} op{info.count !== 1 ? 's' : ''}
+                    </div>
                   </div>
                 )}
               </button>
@@ -1834,24 +1892,38 @@ function CalendarView({ data }) {
 
       {selectedDay && byDay[selectedDay] && (
         <Panel
-          title={new Date(selectedDay).toLocaleDateString('es-AR', { weekday: 'long', day: 'numeric', month: 'long' })}
-          subtitle={`${byDay[selectedDay].count} operaciones · PnL ${fmtMoney(byDay[selectedDay].pnl)}`}
+          title={new Date(selectedDay + 'T00:00:00').toLocaleDateString('es-AR', { weekday: 'long', day: 'numeric', month: 'long' })}
+          subtitle={
+            <span>
+              {byDay[selectedDay].count} operaciones ·{' '}
+              <span style={{ color: byDay[selectedDay].pct >= 0 ? 'var(--profit)' : 'var(--loss)', fontWeight: 600 }}>
+                {fmtPct(byDay[selectedDay].pct)}
+              </span>{' '}
+              · {fmtMoney(byDay[selectedDay].pnl, cur)}
+            </span>
+          }
           action={<button onClick={() => setSelectedDay(null)} className="p-1" style={{ color: 'var(--text-faint)' }}><X size={16} /></button>}
         >
           <div className="space-y-1.5">
             {byDay[selectedDay].trades
               .sort((a, b) => new Date(a.closeDate) - new Date(b.closeDate))
-              .map(t => (
-                <div key={t.id} className="flex items-center gap-3 py-2 px-3 rounded-md" style={{ background: 'var(--bg)' }}>
-                  <span className="font-mono text-xs" style={{ color: 'var(--text-dim)' }}>{fmtTime(t.closeDate)}</span>
-                  <span className="font-mono text-sm font-medium flex-1" style={{ color: 'var(--text)' }}>{t.pair}</span>
-                  <span className="text-[10px] uppercase font-semibold" style={{ color: t.type === 'buy' ? 'var(--profit)' : 'var(--loss)' }}>{t.type}</span>
-                  <span className="font-mono text-xs" style={{ color: 'var(--text-dim)' }}>{Number(t.lots).toFixed(2)} lot</span>
-                  <span className="font-mono text-sm font-semibold w-20 text-right" style={{ color: Number(t.pnl) >= 0 ? 'var(--profit)' : 'var(--loss)' }}>
-                    {fmtMoney(t.pnl)}
-                  </span>
-                </div>
-              ))}
+              .map(t => {
+                const p = pctOf(t);
+                return (
+                  <div key={t.id} className="flex items-center gap-3 py-2 px-3 rounded-md" style={{ background: 'var(--bg)' }}>
+                    <span className="font-mono text-xs" style={{ color: 'var(--text-dim)' }}>{fmtTime(t.closeDate)}</span>
+                    <span className="font-mono text-sm font-medium flex-1" style={{ color: 'var(--text)' }}>{t.pair}</span>
+                    <span className="text-[10px] uppercase font-semibold" style={{ color: t.type === 'buy' ? 'var(--profit)' : 'var(--loss)' }}>{t.type}</span>
+                    <span className="font-mono text-xs" style={{ color: 'var(--text-dim)' }}>{Number(t.lots).toFixed(2)} lot</span>
+                    <span className="font-mono text-xs w-20 text-right" style={{ color: 'var(--text-faint)' }}>
+                      {fmtMoney(t.pnl, cur)}
+                    </span>
+                    <span className="font-mono text-sm font-semibold w-20 text-right" style={{ color: p >= 0 ? 'var(--profit)' : 'var(--loss)' }}>
+                      {fmtPct(p)}
+                    </span>
+                  </div>
+                );
+              })}
           </div>
         </Panel>
       )}
@@ -1861,8 +1933,7 @@ function CalendarView({ data }) {
 
 // ---------- Settings ----------
 function Settings({ data, onUpdate, onClear }) {
-  const [cap, setCap] = useState(data.settings.initialCapital);
-  const [off, setOff] = useState(data.settings.brokerOffset ?? 0);
+  const [tz, setTz] = useState(data.settings.defaultTimezone ?? 0);
 
   const exportJson = () => {
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
@@ -1874,38 +1945,43 @@ function Settings({ data, onUpdate, onClear }) {
   };
 
   const localOffsetH = -new Date().getTimezoneOffset() / 60;
-  const presets = [
-    { v: 0, l: 'GMT (UTC)' },
-    { v: 2, l: 'GMT+2 · EET invierno' },
-    { v: 3, l: 'GMT+3 · EET verano (Pepperstone, IC Markets, etc.)' },
-    { v: -5, l: 'GMT-5 · Este EEUU' },
-  ];
+  const currentSaved = data.settings.defaultTimezone ?? 0;
+  const isDirty = Number(tz) !== Number(currentSaved);
 
   return (
     <div className="space-y-4 max-w-2xl">
-      <Panel title="Zona horaria del broker / MT5" subtitle={`Tu hora local: ${offsetLabel(localOffsetH)}. Los trades se muestran siempre en tu hora local, pero los ingresás en hora del broker para que coincidan con lo que ves en MT5.`}>
+      <Panel
+        title="Timezone por defecto"
+        subtitle={`Tu hora local: ${offsetLabel(localOffsetH)}. Esta es la TZ que se asume al cargar nuevas operaciones — cada operación queda con su propia TZ guardada, así que cambiar este valor más adelante NO afecta los trades existentes.`}
+      >
         <div className="flex flex-col sm:flex-row gap-2 mt-2">
           <div className="flex-1">
             <div className="flex items-center gap-2">
               <Globe size={14} style={{ color: 'var(--text-dim)' }} />
-              <span className="font-mono text-sm" style={{ color: 'var(--text)' }}>{offsetLabel(off)}</span>
+              <span className="font-mono text-sm" style={{ color: 'var(--text)' }}>{offsetLabel(tz)}</span>
+              {isDirty && (
+                <span className="text-[10px] px-1.5 py-0.5 rounded" style={{ background: 'rgba(212,175,55,0.12)', color: 'var(--accent)', border: '1px solid rgba(212,175,55,0.25)' }}>
+                  cambios sin guardar
+                </span>
+              )}
             </div>
             <input
               type="range" min="-12" max="14" step="1"
-              value={off} onChange={e => setOff(Number(e.target.value))}
+              value={tz} onChange={e => setTz(Number(e.target.value))}
               className="w-full mt-2"
               style={{ accentColor: 'var(--accent)' }}
             />
             <div className="flex flex-wrap gap-1.5 mt-3">
-              {presets.map(p => (
+              {TZ_PRESETS.map(p => (
                 <button
                   key={p.v}
-                  onClick={() => setOff(p.v)}
+                  onClick={() => setTz(p.v)}
                   className="px-2 py-1 rounded text-[11px]"
                   style={{
-                    background: off === p.v ? 'var(--accent)' : 'var(--surface-2)',
-                    color: off === p.v ? '#0a0a0c' : 'var(--text-dim)',
-                    border: '1px solid var(--border)'
+                    background: Number(tz) === p.v ? 'var(--accent)' : 'var(--surface-2)',
+                    color: Number(tz) === p.v ? '#0a0a0c' : 'var(--text-dim)',
+                    border: '1px solid var(--border)',
+                    fontWeight: Number(tz) === p.v ? 600 : 400,
                   }}
                 >
                   {p.l}
@@ -1913,28 +1989,38 @@ function Settings({ data, onUpdate, onClear }) {
               ))}
             </div>
           </div>
-          <button onClick={() => onUpdate({ brokerOffset: Number(off) })} className="px-4 py-2 rounded-md text-sm font-medium self-start" style={{ background: 'var(--accent)', color: '#0a0a0c' }}>
+          <button onClick={() => onUpdate({ defaultTimezone: Number(tz) })} className="px-4 py-2 rounded-md text-sm font-medium self-start" style={{ background: 'var(--accent)', color: '#0a0a0c' }}>
             Guardar
           </button>
         </div>
         <div className="mt-3 p-2.5 rounded-md text-xs flex items-start gap-2" style={{ background: 'rgba(212,175,55,0.08)', border: '1px solid rgba(212,175,55,0.2)', color: 'var(--text-dim)' }}>
           <AlertCircle size={13} className="flex-shrink-0 mt-0.5" style={{ color: 'var(--accent)' }} />
-          <div>Si cambiás este valor después de haber cargado operaciones, los trades existentes no se reajustan. Configurálo una vez al principio.</div>
+          <div>
+            Cada operación se guarda con su propio timezone (elegible al cargarla). Esta config es solo el valor que aparece preseleccionado en formularios e importadores nuevos.
+          </div>
         </div>
       </Panel>
 
-      <Panel title="Capital inicial" subtitle="Usado para calcular el porcentaje de crecimiento y el drawdown">
-        <div className="flex gap-2 mt-2">
-          <input type="number" step="1" value={cap} onChange={e => setCap(e.target.value)} style={inputStyle} className="flex-1 px-3 py-2 rounded-md font-mono text-sm" />
-          <button onClick={() => onUpdate({ initialCapital: Number(cap) })} className="px-4 py-2 rounded-md text-sm font-medium" style={{ background: 'var(--accent)', color: '#0a0a0c' }}>
-            Guardar
-          </button>
+      <Panel title="Cómo funcionan los porcentajes" subtitle="Por qué el % es la métrica primaria">
+        <div className="text-xs space-y-2" style={{ color: 'var(--text-dim)', lineHeight: 1.6 }}>
+          <p>
+            Cada trade carga su propio <strong style={{ color: 'var(--text)' }}>valor de cuenta</strong> — el capital que tenías cuando lo operaste.
+            El % de la operación es <span className="font-mono" style={{ color: 'var(--text)' }}>pnl ÷ valor_cuenta × 100</span>.
+          </p>
+          <p>
+            Esto te permite comparar rendimiento entre cuentas de distinto tamaño (un $25 en una cuenta de $5K es 0.50%, mientras que el mismo $25 en una de $50K es 0.05%).
+            Las métricas agregadas (PnL Total, Mensual, Drawdown, Best/Worst, etc.) usan esta normalización.
+          </p>
+          <p>
+            <strong style={{ color: 'var(--text)' }}>Importante:</strong> si modificás el valor de cuenta de operaciones pasadas, los % se recalculan retroactivamente.
+          </p>
         </div>
       </Panel>
+
       <Panel title="Datos" subtitle={`${data.trades.length} operaciones guardadas localmente en este dispositivo`}>
         <div className="flex flex-col sm:flex-row flex-wrap gap-2 mt-1">
           <button
-            onClick={() => exportToExcel(data.trades, data.settings.brokerOffset ?? 0)}
+            onClick={() => exportToExcel(data.trades, data.settings.defaultTimezone ?? 0)}
             disabled={!data.trades.length}
             className="flex items-center justify-center gap-2 px-4 py-2 rounded-md text-sm font-medium"
             style={{
@@ -1955,7 +2041,7 @@ function Settings({ data, onUpdate, onClear }) {
           </button>
         </div>
         <div className="mt-3 text-xs" style={{ color: 'var(--text-faint)' }}>
-          El Excel exportado tiene el mismo formato que el importador acepta, así podés editarlo en hoja de cálculo y volverlo a subir.
+          El Excel exportado conserva el TZ y valor de cuenta de cada operación, así que podés editarlo en una hoja de cálculo y reimportarlo sin perder esa información.
         </div>
       </Panel>
     </div>
@@ -1976,8 +2062,8 @@ function EmptyState({ message }) {
 function Toast({ msg, type }) {
   const colors = {
     success: { bg: 'rgba(74,222,128,0.12)', border: 'rgba(74,222,128,0.35)', text: 'var(--profit)' },
-    info: { bg: 'rgba(255,255,255,0.06)', border: 'rgba(255,255,255,0.1)', text: 'var(--text)' },
-    error: { bg: 'rgba(248,113,113,0.12)', border: 'rgba(248,113,113,0.35)', text: 'var(--loss)' }
+    info:    { bg: 'rgba(255,255,255,0.06)', border: 'rgba(255,255,255,0.1)', text: 'var(--text)' },
+    error:   { bg: 'rgba(248,113,113,0.12)', border: 'rgba(248,113,113,0.35)', text: 'var(--loss)' }
   };
   const c = colors[type] || colors.info;
   return (

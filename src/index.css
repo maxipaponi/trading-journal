@@ -2,18 +2,13 @@
 @tailwind components;
 @tailwind utilities;
 
-* {
+html, body, #root {
   margin: 0;
   padding: 0;
-  box-sizing: border-box;
-}
-
-body {
-  margin: 0;
+  min-height: 100%;
+  background: #07070a;
+  color: #f0f0eb;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-}
-
-#root {
-  min-height: 100vh;
+  text-rendering: optimizeLegibility;
 }

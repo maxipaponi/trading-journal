@@ -1,232 +1,87 @@
-# Trading Journal
+# Trading Journal · v2
 
-Aplicación web para llevar un historial completo de operaciones de trading con análisis temporal, gráficos, y exportación a Excel.
+Diario de operaciones de forex con análisis temporal, calendario y métricas en porcentaje. Datos guardados localmente en el navegador (LocalStorage). Por **Maxi Paponi**.
 
-**By Maxi Paponi**
-
----
-
-## 🚀 Cómo publicar en Vercel (paso a paso)
-
-### Requisitos previos
-
-1. **Node.js instalado** (versión 18 o superior)
-   - Descargá desde: https://nodejs.org/
-   - Elegí la versión LTS (recomendada)
-   - Instalá con las opciones por defecto
-
-2. **Git instalado**
-   - Descargá desde: https://git-scm.com/
-   - Instalá con las opciones por defecto
-
-3. **Cuenta en GitHub**
-   - Creá una gratis en: https://github.com/
-
-4. **Cuenta en Vercel**
-   - Creá una gratis en: https://vercel.com/
-   - Podés usar "Continue with GitHub" para vincularla directamente
-
----
-
-### Paso 1: Descargar el proyecto
-
-1. Descomprimí la carpeta `trading-journal-web` que te compartí
-2. Abrí la Terminal (Mac) o Command Prompt (Windows)
-3. Navegá a la carpeta del proyecto:
-   ```bash
-   cd ruta/donde/descomprimiste/trading-journal-web
-   ```
-
----
-
-### Paso 2: Instalar dependencias
-
-En la terminal, ejecutá:
+## Setup
 
 ```bash
 npm install
+npm run dev      # arranca en http://localhost:5173
+npm run build    # build de producción en /dist
+npm run preview  # sirve el build local
 ```
 
-Esto descarga todas las librerías necesarias (React, Recharts, SheetJS, etc.). Tarda 1-2 minutos.
+## Qué cambió en v2 respecto a v1
 
----
+El modelo de datos pasó de "una cuenta global con capital fijo" a **una cuenta por operación**. Cada trade ahora carga dos campos nuevos:
 
-### Paso 3: Probar localmente
+- **`accountValue`** — el capital de la cuenta cuando se hizo ese trade. El `%` del trade es `pnl / accountValue * 100`. Esto permite comparar rendimiento entre cuentas de distinto tamaño (un $25 en una cuenta de $5K es 0.50%; el mismo $25 en una de $50K es 0.05%).
+- **`tz`** — el timezone (offset GMT) en el que se cargó la operación. Se usa para mostrar/editar las fechas en la misma TZ original, sin alterar el momento UTC almacenado.
 
-Para verificar que todo funciona, ejecutá:
+Los **settings** ahora solo guardan:
+- `currency` (USD por defecto)
+- `defaultTimezone` — el TZ que se preselecciona al cargar nuevas operaciones (configurable en Ajustes). Reemplaza a `brokerOffset`.
 
-```bash
-npm run dev
+El campo `initialCapital` fue **removido** (ahora cada trade carga su propio valor de cuenta).
+
+### Migración automática v1 → v2
+
+Al abrir la app por primera vez, si hay datos en `forex-journal-v1` se migran transparentemente a `forex-journal-v2`:
+- `settings.brokerOffset` → `settings.defaultTimezone` y se aplica como `tz` a cada trade migrado.
+- `settings.initialCapital` → se aplica como `accountValue` a cada trade migrado (o `$10.000` si no estaba seteado).
+
+El `localStorage` viejo no se borra, así que es seguro.
+
+## Métricas
+
+Todas las métricas agregadas usan **% como métrica primaria** y **$ como métrica secundaria**:
+
+- **Dashboard** — KPIs duales en %/$, curva acumulada en %, mensual en %, best/worst en %.
+- **Lista de operaciones** — columnas para `%` y `Valor cuenta`.
+- **Calendario** — celdas pintadas e intensidad por % diario, label visible en %, tooltip con %+$.
+- **Análisis temporal** — barras por hora/día y heatmap usan %; mejor/peor hora-día se rankean por %.
+- **Drawdown** — calculado sobre la curva de % acumulado.
+
+## Excel I/O
+
+Las columnas del export/import son:
+
+```
+Apertura · Cierre · Par · Tipo · Lotes · PnL · Valor Cuenta · Timezone (GMT) · Notas
 ```
 
-Vas a ver algo como:
+`Valor Cuenta` y `Timezone (GMT)` son **opcionales** al importar — si faltan se usa `$10.000` y el `defaultTimezone` configurado. El parser también acepta variantes en inglés (`Account`, `TZ`, `GMT`, `Open`, `Close`, `Symbol`, etc.).
+
+El export es **lossless** — usa el `tz` propio de cada operación para serializar las fechas, así que un round-trip export → editar en Excel → reimportar conserva toda la info.
+
+Plantilla descargable disponible desde el importador (`Agregar → Desde Excel/CSV → Plantilla`).
+
+## Stack
+
+- **React 18** + **Vite 5**
+- **Recharts** para gráficos
+- **lucide-react** para iconos
+- **xlsx** (SheetJS) para Excel I/O
+- **Tailwind CSS** (utility classes); estilos custom inyectados en `<style>` dentro del componente raíz para variables CSS y glassmorphism.
+- **Fonts**: Fraunces (display), JetBrains Mono (datos), Manrope (UI) — cargadas vía Google Fonts.
+
+## Estructura
 
 ```
-  VITE v5.4.2  ready in 523 ms
-
-  ➜  Local:   http://localhost:5173/
-  ➜  Network: use --host to expose
+.
+├── index.html
+├── package.json
+├── vite.config.js
+├── tailwind.config.js
+├── postcss.config.js
+└── src/
+    ├── main.jsx       # entry React
+    ├── index.css      # Tailwind directives
+    └── App.jsx        # toda la app (~2200 líneas, bien comentada por sección)
 ```
 
-Abrí http://localhost:5173/ en tu navegador. Deberías ver la aplicación funcionando.
+## Persistencia
 
-**Probá:**
-- Cargar una operación manual
-- Exportar a Excel
-- Ver el dashboard
-
-Cuando termines de probar, presioná `Ctrl + C` en la terminal para detener el servidor.
-
----
-
-### Paso 4: Crear repositorio en GitHub
-
-1. Andá a https://github.com/new
-2. Ponele un nombre: `trading-journal` (o el que quieras)
-3. Dejá todo lo demás como está (repo privado está bien)
-4. Click en **"Create repository"**
-
-GitHub te va a mostrar instrucciones. Ignoralas por ahora.
-
----
-
-### Paso 5: Subir el proyecto a GitHub
-
-En la terminal (asegurate de estar en la carpeta del proyecto), ejecutá estos comandos **uno por uno**:
-
-```bash
-git init
-git add .
-git commit -m "Primer commit - Trading Journal"
-git branch -M main
-git remote add origin https://github.com/TU-USUARIO/trading-journal.git
-git push -u origin main
-```
-
-**Importante:** Reemplazá `TU-USUARIO` por tu nombre de usuario de GitHub.
-
-Si es la primera vez que usás Git, te va a pedir que configures tu nombre y email:
-
-```bash
-git config --global user.name "Tu Nombre"
-git config --global user.email "tu@email.com"
-```
-
-Después repetí el `git commit` y `git push`.
-
----
-
-### Paso 6: Conectar con Vercel
-
-1. Andá a https://vercel.com/
-2. Click en **"Add New..." → Project**
-3. Si no conectaste GitHub aún, click en **"Connect GitHub Account"**
-4. Autorizá a Vercel a acceder a tus repositorios
-5. Buscá `trading-journal` en la lista de repos
-6. Click en **"Import"**
-
-Vercel detecta automáticamente que es un proyecto Vite. Las configuraciones deberían verse así:
-
-- **Framework Preset:** Vite
-- **Build Command:** `npm run build`
-- **Output Directory:** `dist`
-- **Install Command:** `npm install`
-
-7. Click en **"Deploy"**
-
-Vercel va a:
-- Instalar las dependencias
-- Compilar el proyecto
-- Publicarlo
-
-Esto tarda **1-3 minutos**.
-
----
-
-### Paso 7: ¡Listo! 🎉
-
-Cuando termine, vas a ver una pantalla de éxito con:
-
-- **URL de tu app:** algo como `https://trading-journal-abc123.vercel.app`
-- Botón para **"Visit"** (visitarla)
-
-**Copiá esa URL.** Es tu aplicación publicada en internet, accesible desde cualquier dispositivo.
-
----
-
-## 📱 Instalar como app en tu celular (PWA)
-
-### iPhone / iPad:
-
-1. Abrí Safari y andá a tu URL de Vercel
-2. Tocá el botón de **Compartir** (cuadrado con flecha hacia arriba)
-3. Scrolleá y tocá **"Agregar a pantalla de inicio"**
-4. Ponele un nombre: "Trading Journal"
-5. Tocá **"Agregar"**
-
-Ahora tenés un ícono en tu pantalla como cualquier app.
-
-### Android:
-
-1. Abrí Chrome y andá a tu URL de Vercel
-2. Tocá el menú (tres puntos) → **"Agregar a pantalla de inicio"**
-3. Confirmá
-
----
-
-## 🔄 Actualizar la app después
-
-Cada vez que quieras hacer cambios:
-
-1. Editá el código localmente
-2. Probalo con `npm run dev`
-3. Subí los cambios a GitHub:
-   ```bash
-   git add .
-   git commit -m "Descripción del cambio"
-   git push
-   ```
-4. **Vercel detecta el push automáticamente** y publica la nueva versión en ~1 minuto
-
-No tenés que tocar nada en Vercel. Todo es automático.
-
----
-
-## 🛠️ Comandos útiles
-
-```bash
-# Correr localmente
-npm run dev
-
-# Compilar para producción (opcional, Vercel lo hace solo)
-npm run build
-
-# Ver la versión compilada localmente
-npm run preview
-```
-
----
-
-## 🆘 Problemas comunes
-
-### "npm: command not found"
-→ Node.js no está instalado o no está en el PATH. Reinstalá Node.js.
-
-### Error al hacer `git push`
-→ Revisá que hayas reemplazado `TU-USUARIO` por tu usuario real de GitHub.
-→ Puede que te pida usuario y contraseña. Si tenés 2FA activado en GitHub, necesitás un Personal Access Token en vez de tu contraseña.
-
-### La app no se ve bien en el celular
-→ Esperá 5 minutos y limpiá la caché del navegador. Vercel a veces tarda en propagar cambios.
-
-### Los datos no se guardan entre dispositivos
-→ Es normal. Los datos viven en el navegador local (localStorage). Si querés sincronización, necesitarías agregar un backend (Firebase, Supabase, etc.).
-
----
-
-## 📧 Contacto
-
-Cualquier duda, avisame.
-
-**Autor:** Maxi Paponi  
-**Versión:** 1.0.0
+- Storage: `localStorage` con la key `forex-journal-v2`.
+- Backup recomendado: **Ajustes → Exportar Excel** o **Exportar JSON**.
+- Borrar todo: **Ajustes → Borrar todo** (irreversible).
