@@ -10,8 +10,11 @@ import {
   ChevronLeft, ChevronRight, X, Loader2, Target, Activity,
   ArrowUpRight, ArrowDownRight, Wallet, Award, AlertCircle, CheckCircle2,
   Pencil, Save, FileText, Clock, Globe, Sun, Moon,
-  FileSpreadsheet, Download
+  FileSpreadsheet, Download, LogOut
 } from 'lucide-react';
+import { supabase } from './lib/supabase';
+import { GLOBAL_CSS } from './lib/styles';
+import AuthGate from './components/AuthGate';
 
 const STORAGE_KEY = 'forex-journal-v2';
 const LEGACY_STORAGE_KEY = 'forex-journal-v1';
@@ -135,76 +138,197 @@ const tradeTz = (t, fallback = 0) => {
 };
 const tradeAccountValue = (t) => Number(t?.accountValue) || DEFAULT_ACCOUNT_VALUE;
 
+// ---------- DB mappers (camelCase ↔ snake_case) ----------
+const toDB = (trade, userId) => ({
+  id: trade.id,
+  user_id: userId,
+  open_date: trade.openDate || null,
+  close_date: trade.closeDate || null,
+  pair: trade.pair || '',
+  type: trade.type || 'buy',
+  lots: Number(trade.lots) || 0,
+  pnl: Number(trade.pnl) || 0,
+  account_value: Number(trade.accountValue) || DEFAULT_ACCOUNT_VALUE,
+  tz: Number(trade.tz) || 0,
+  notes: trade.notes || '',
+});
+
+const fromDB = (row) => ({
+  id: row.id,
+  openDate: row.open_date,
+  closeDate: row.close_date,
+  pair: row.pair,
+  type: row.type,
+  lots: Number(row.lots),
+  pnl: Number(row.pnl),
+  accountValue: Number(row.account_value),
+  tz: Number(row.tz),
+  notes: row.notes || '',
+});
+
 // ---------- main ----------
 export default function TradingJournal() {
   const [data, setData] = useState(DEFAULT_DATA);
   const [tab, setTab] = useState('dashboard');
   const [loading, setLoading] = useState(true);
   const [toast, setToast] = useState(null);
+  const [user, setUser] = useState(null);
 
+  // ---- Auth listener ----
   useEffect(() => {
-    try {
-      const stored = localStorage.getItem(STORAGE_KEY);
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        // Make sure settings have all current keys (forward-compatible defaults).
-        setData({
-          trades: parsed.trades || [],
-          settings: {
-            currency: parsed.settings?.currency || 'USD',
-            defaultTimezone: Number(parsed.settings?.defaultTimezone) || 0,
-          }
-        });
-      } else {
-        // Migrate from v1 if present
-        const legacy = localStorage.getItem(LEGACY_STORAGE_KEY);
-        if (legacy) {
-          const parsed = JSON.parse(legacy);
-          const fallbackValue = Number(parsed.settings?.initialCapital) || DEFAULT_ACCOUNT_VALUE;
-          const legacyTz = Number(parsed.settings?.brokerOffset) || 0;
-          const migrated = {
-            trades: (parsed.trades || []).map(t => ({
-              ...t,
-              accountValue: Number(t.accountValue) || fallbackValue,
-              tz: t.tz === undefined ? legacyTz : Number(t.tz) || 0,
-            })),
-            settings: {
-              currency: parsed.settings?.currency || 'USD',
-              defaultTimezone: legacyTz,
-            }
-          };
-          setData(migrated);
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(migrated));
-        }
-      }
-    } catch (e) { console.error(e); }
-    setLoading(false);
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      setUser(session?.user ?? null);
+      if (!session?.user) setLoading(false);
+    });
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+      setUser(session?.user ?? null);
+      if (!session?.user) { setData(DEFAULT_DATA); setLoading(false); }
+    });
+    return () => subscription.unsubscribe();
   }, []);
 
-  const persist = (next) => {
-    setData(next);
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(next)); }
-    catch (e) { console.error(e); }
+  // ---- Load data from Supabase when user is available ----
+  useEffect(() => {
+    if (!user) return;
+    loadFromSupabase(user.id);
+  }, [user?.id]);
+
+  const loadFromSupabase = async (userId) => {
+    setLoading(true);
+    try {
+      const [{ data: trades, error: tErr }, { data: settingsRow, error: sErr }] = await Promise.all([
+        supabase.from('trades').select('*').eq('user_id', userId).order('open_date', { ascending: false }),
+        supabase.from('settings').select('*').eq('user_id', userId).maybeSingle(),
+      ]);
+      if (tErr) throw tErr;
+      if (sErr) throw sErr;
+
+      const mappedSettings = settingsRow
+        ? { currency: settingsRow.currency, defaultTimezone: Number(settingsRow.default_timezone) }
+        : DEFAULT_DATA.settings;
+
+      if (!trades || trades.length === 0) {
+        // Try to migrate localStorage data on first login
+        const migrated = await migrateLocalStorage(userId, mappedSettings);
+        if (migrated) {
+          // Reload after migration
+          const { data: fresh } = await supabase.from('trades').select('*').eq('user_id', userId).order('open_date', { ascending: false });
+          const { data: freshSettings } = await supabase.from('settings').select('*').eq('user_id', userId).maybeSingle();
+          setData({
+            trades: (fresh || []).map(fromDB),
+            settings: freshSettings
+              ? { currency: freshSettings.currency, defaultTimezone: Number(freshSettings.default_timezone) }
+              : mappedSettings,
+          });
+        } else {
+          setData({ trades: [], settings: mappedSettings });
+        }
+      } else {
+        setData({ trades: trades.map(fromDB), settings: mappedSettings });
+      }
+    } catch (e) {
+      console.error(e);
+      showToast('Error al cargar datos', 'error');
+    }
+    setLoading(false);
   };
 
-  const addTrades = (newTrades) => {
+  const migrateLocalStorage = async (userId, fallbackSettings) => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem(LEGACY_STORAGE_KEY);
+      if (!raw) return false;
+      const parsed = JSON.parse(raw);
+      const localTrades = parsed.trades || [];
+      if (!localTrades.length) return false;
+
+      const legacyTz = Number(parsed.settings?.brokerOffset) || 0;
+      const fallbackValue = Number(parsed.settings?.initialCapital) || DEFAULT_ACCOUNT_VALUE;
+      const rows = localTrades.map(t => toDB({
+        ...t,
+        id: t.id || uid(),
+        accountValue: Number(t.accountValue) || fallbackValue,
+        tz: t.tz === undefined ? legacyTz : Number(t.tz) || 0,
+      }, userId));
+
+      const { error } = await supabase.from('trades').insert(rows);
+      if (error) { console.error('Migration insert error:', error); return false; }
+
+      await supabase.from('settings').upsert({
+        user_id: userId,
+        currency: parsed.settings?.currency || fallbackSettings.currency || 'USD',
+        default_timezone: Number(parsed.settings?.defaultTimezone ?? parsed.settings?.brokerOffset) || 0,
+      });
+
+      showToast(`${localTrades.length} operación${localTrades.length !== 1 ? 'es' : ''} migrada${localTrades.length !== 1 ? 's' : ''} a la nube`, 'success');
+      return true;
+    } catch (e) {
+      console.error('Migration error:', e);
+      return false;
+    }
+  };
+
+  const addTrades = async (newTrades) => {
     const withIds = newTrades.map(t => ({ ...t, id: t.id || uid() }));
-    persist({ ...data, trades: [...data.trades, ...withIds] });
-    showToast(`${newTrades.length} operaci${newTrades.length === 1 ? 'ón agregada' : 'ones agregadas'}`, 'success');
+    setData(prev => ({ ...prev, trades: [...prev.trades, ...withIds] }));
+    const { error } = await supabase.from('trades').insert(withIds.map(t => toDB(t, user.id)));
+    if (error) {
+      setData(prev => ({ ...prev, trades: prev.trades.filter(t => !withIds.find(w => w.id === t.id)) }));
+      showToast('Error al guardar', 'error');
+    } else {
+      showToast(`${newTrades.length} operaci${newTrades.length === 1 ? 'ón agregada' : 'ones agregadas'}`, 'success');
+    }
   };
-  const updateTrade = (id, patch) => {
-    persist({ ...data, trades: data.trades.map(t => t.id === id ? { ...t, ...patch } : t) });
+
+  const updateTrade = async (id, patch) => {
+    const existing = data.trades.find(t => t.id === id);
+    if (!existing) return;
+    const merged = { ...existing, ...patch };
+    setData(prev => ({ ...prev, trades: prev.trades.map(t => t.id === id ? merged : t) }));
+    const { error } = await supabase.from('trades').update(toDB(merged, user.id)).eq('id', id).eq('user_id', user.id);
+    if (error) {
+      setData(prev => ({ ...prev, trades: prev.trades.map(t => t.id === id ? existing : t) }));
+      showToast('Error al actualizar', 'error');
+    }
   };
-  const deleteTrade = (id) => {
-    persist({ ...data, trades: data.trades.filter(t => t.id !== id) });
-    showToast('Operación eliminada', 'info');
+
+  const deleteTrade = async (id) => {
+    const backup = data.trades.find(t => t.id === id);
+    setData(prev => ({ ...prev, trades: prev.trades.filter(t => t.id !== id) }));
+    const { error } = await supabase.from('trades').delete().eq('id', id).eq('user_id', user.id);
+    if (error) {
+      setData(prev => ({ ...prev, trades: [...prev.trades, backup] }));
+      showToast('Error al eliminar', 'error');
+    } else {
+      showToast('Operación eliminada', 'info');
+    }
   };
-  const updateSettings = (patch) => persist({ ...data, settings: { ...data.settings, ...patch } });
-  const clearAll = () => {
-    if (confirm('¿Borrar todas las operaciones? Esta acción no se puede deshacer.')) {
-      persist(DEFAULT_DATA);
+
+  const updateSettings = async (patch) => {
+    const next = { ...data.settings, ...patch };
+    setData(prev => ({ ...prev, settings: next }));
+    const { error } = await supabase.from('settings').upsert({
+      user_id: user.id,
+      currency: next.currency,
+      default_timezone: Number(next.defaultTimezone),
+    });
+    if (error) showToast('Error al guardar ajustes', 'error');
+  };
+
+  const clearAll = async () => {
+    if (!confirm('¿Borrar todas las operaciones? Esta acción no se puede deshacer.')) return;
+    const backup = data.trades;
+    setData(prev => ({ ...prev, trades: [] }));
+    const { error } = await supabase.from('trades').delete().eq('user_id', user.id);
+    if (error) {
+      setData(prev => ({ ...prev, trades: backup }));
+      showToast('Error al borrar', 'error');
+    } else {
       showToast('Historial limpio', 'info');
     }
+  };
+
+  const handleLogout = async () => {
+    await supabase.auth.signOut();
   };
 
   const showToast = (msg, type = 'success') => {
@@ -212,12 +336,14 @@ export default function TradingJournal() {
     setTimeout(() => setToast(null), 3200);
   };
 
+  if (!user) return <AuthGate onAuth={setUser} />;
+
   return (
     <div className="min-h-screen w-full" style={styles.app}>
       <style>{GLOBAL_CSS}</style>
 
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
-        <Header tab={tab} setTab={setTab} />
+        <Header tab={tab} setTab={setTab} user={user} onLogout={handleLogout} />
 
         <main className="mt-6">
           {loading ? (
@@ -240,7 +366,7 @@ export default function TradingJournal() {
           <span style={{ margin: '0 0.5em', color: 'var(--border)' }}>·</span>
           <span style={{ color: 'var(--accent)', opacity: 0.7 }}>by Maxi Paponi</span>
           <span style={{ margin: '0 0.5em', color: 'var(--border)' }}>·</span>
-          datos guardados localmente
+          sincronizado en la nube
         </footer>
       </div>
 
@@ -250,7 +376,7 @@ export default function TradingJournal() {
 }
 
 // ---------- Header ----------
-function Header({ tab, setTab }) {
+function Header({ tab, setTab, user, onLogout }) {
   const tabs = [
     { id: 'dashboard', label: 'Panel', icon: LayoutDashboard },
     { id: 'trades', label: 'Operaciones', icon: List },
@@ -281,6 +407,29 @@ function Header({ tab, setTab }) {
             Historial · Análisis · Rendimiento
           </p>
         </div>
+
+        {/* User + logout */}
+        {user && (
+          <div className="flex items-center gap-2 flex-shrink-0">
+            <span className="hidden sm:block text-xs font-mono truncate max-w-[160px]" style={{ color: 'var(--text-faint)' }}>
+              {user.email}
+            </span>
+            <button
+              onClick={onLogout}
+              title="Cerrar sesión"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium"
+              style={{
+                background: 'rgba(255,255,255,0.04)',
+                border: '1px solid rgba(255,255,255,0.08)',
+                color: 'var(--text-dim)',
+                cursor: 'pointer',
+              }}
+            >
+              <LogOut size={13} />
+              <span className="hidden sm:inline">Salir</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Nav tabs — frosted glass bar */}
@@ -2017,7 +2166,7 @@ function Settings({ data, onUpdate, onClear }) {
         </div>
       </Panel>
 
-      <Panel title="Datos" subtitle={`${data.trades.length} operaciones guardadas localmente en este dispositivo`}>
+      <Panel title="Datos" subtitle={`${data.trades.length} operaciones sincronizadas en la nube`}>
         <div className="flex flex-col sm:flex-row flex-wrap gap-2 mt-1">
           <button
             onClick={() => exportToExcel(data.trades, data.settings.defaultTimezone ?? 0)}
@@ -2095,126 +2244,4 @@ const styles = {
   }
 };
 
-const GLOBAL_CSS = `
-  @import url('https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400..700;1,9..144,400..600&family=JetBrains+Mono:wght@400..700&family=Manrope:wght@300..700&display=swap');
-
-  :root {
-    --bg: #07070a;
-    --surface: rgba(22, 22, 28, 0.72);
-    --surface-solid: #16161c;
-    --surface-2: rgba(30, 30, 38, 0.80);
-    --border: rgba(255, 255, 255, 0.07);
-    --border-strong: rgba(255, 255, 255, 0.12);
-    --text: #f0f0eb;
-    --text-dim: #8a8a94;
-    --text-faint: #4e4e58;
-    --profit: #4ade80;
-    --loss: #f87171;
-    --accent: #d4af37;
-    --glass-blur: 16px;
-    --glass-bg: rgba(255, 255, 255, 0.035);
-    --glass-bg-hover: rgba(255, 255, 255, 0.055);
-    --glass-border: rgba(255, 255, 255, 0.09);
-    --glass-shadow: 0 4px 24px rgba(0,0,0,0.55), 0 1px 0 rgba(255,255,255,0.04) inset;
-  }
-
-  /* ── ambient background ── */
-  body { background: var(--bg); }
-
-  #root::before {
-    content: '';
-    position: fixed;
-    top: -30vh; left: -20vw;
-    width: 70vw; height: 70vh;
-    background: radial-gradient(ellipse at center, rgba(212,175,55,0.055) 0%, transparent 65%);
-    pointer-events: none; z-index: 0;
-  }
-  #root::after {
-    content: '';
-    position: fixed;
-    bottom: -20vh; right: -15vw;
-    width: 55vw; height: 55vh;
-    background: radial-gradient(ellipse at center, rgba(74,222,128,0.035) 0%, transparent 65%);
-    pointer-events: none; z-index: 0;
-  }
-
-  /* ── fonts ── */
-  .font-display {
-    font-family: 'Fraunces', Georgia, serif;
-    font-optical-sizing: auto;
-    font-variation-settings: "opsz" 48, "SOFT" 50;
-  }
-  .font-mono { font-family: 'JetBrains Mono', 'SF Mono', monospace; font-feature-settings: 'tnum' 1; }
-
-  /* ── glass ── */
-  .glass {
-    background: var(--glass-bg);
-    backdrop-filter: blur(var(--glass-blur)) saturate(160%);
-    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(160%);
-    border: 1px solid var(--glass-border);
-    box-shadow: var(--glass-shadow);
-  }
-  .glass-logo {
-    background: linear-gradient(135deg, rgba(212,175,55,0.18) 0%, rgba(212,175,55,0.06) 100%);
-    backdrop-filter: blur(12px) saturate(140%);
-    -webkit-backdrop-filter: blur(12px) saturate(140%);
-    border: 1px solid rgba(212,175,55,0.28);
-    box-shadow: 0 0 18px rgba(212,175,55,0.12), 0 1px 0 rgba(255,255,255,0.06) inset;
-  }
-  .glass-badge {
-    background: rgba(212,175,55,0.10);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
-    border: 1px solid rgba(212,175,55,0.22);
-    box-shadow: 0 1px 6px rgba(212,175,55,0.08);
-  }
-  .glass-nav {
-    background: rgba(255,255,255,0.025);
-    backdrop-filter: blur(14px) saturate(140%);
-    -webkit-backdrop-filter: blur(14px) saturate(140%);
-    border: 1px solid var(--glass-border);
-    box-shadow: 0 2px 16px rgba(0,0,0,0.4);
-  }
-  .glass-panel {
-    background: var(--glass-bg);
-    backdrop-filter: blur(var(--glass-blur)) saturate(150%);
-    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(150%);
-    border: 1px solid var(--glass-border);
-    box-shadow: var(--glass-shadow);
-    transition: box-shadow 0.2s ease, border-color 0.2s ease;
-  }
-  .glass-panel:hover {
-    border-color: var(--border-strong);
-    box-shadow: 0 6px 32px rgba(0,0,0,0.65), 0 1px 0 rgba(255,255,255,0.06) inset;
-  }
-  .glass-kpi {
-    background: linear-gradient(145deg, rgba(255,255,255,0.05) 0%, rgba(255,255,255,0.02) 100%);
-    backdrop-filter: blur(12px) saturate(140%);
-    -webkit-backdrop-filter: blur(12px) saturate(140%);
-    border: 1px solid var(--glass-border);
-    box-shadow: 0 2px 12px rgba(0,0,0,0.45), 0 1px 0 rgba(255,255,255,0.05) inset;
-    transition: transform 0.15s ease, box-shadow 0.15s ease;
-  }
-  .glass-kpi:hover {
-    transform: translateY(-1px);
-    box-shadow: 0 6px 20px rgba(0,0,0,0.55), 0 1px 0 rgba(255,255,255,0.07) inset;
-  }
-
-  /* ── scrollbar ── */
-  .no-scrollbar::-webkit-scrollbar { display: none; }
-  .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
-
-  /* ── inputs ── */
-  input::-webkit-calendar-picker-indicator { filter: invert(0.6); cursor: pointer; }
-  input:focus, select:focus, textarea:focus { border-color: rgba(212,175,55,0.5) !important; outline: none; }
-
-  table { border-collapse: collapse; }
-
-  @keyframes fadein { from { opacity: 0; transform: translate(-50%, 8px); } to { opacity: 1; transform: translate(-50%, 0); } }
-  .animate-fadein { animation: fadein 0.25s ease-out; }
-
-  @keyframes shimmer {
-    0%   { background-position: -200% center; }
-    100% { background-position:  200% center; }
-  }
-`;
+// GLOBAL_CSS is imported from src/lib/styles.js
