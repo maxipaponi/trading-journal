@@ -12,7 +12,7 @@ import {
   Pencil, Save, FileText, Clock, Globe, Sun, Moon,
   FileSpreadsheet, Download, LogOut
 } from 'lucide-react';
-import { supabase } from './lib/supabase';
+import { supabase, supabaseConfigured } from './lib/supabase';
 import { GLOBAL_CSS } from './lib/styles';
 import AuthGate from './components/AuthGate';
 
@@ -138,6 +138,48 @@ const tradeTz = (t, fallback = 0) => {
 };
 const tradeAccountValue = (t) => Number(t?.accountValue) || DEFAULT_ACCOUNT_VALUE;
 
+// ---------- pair helpers ----------
+// Normalize a pair symbol so the same instrument never splits into two by typo:
+// uppercase, strip whitespace/slashes/dashes and any broker suffix (e.g. "EURUSD.r" -> "EURUSD").
+const normalizePair = (raw) => {
+  if (!raw) return '';
+  return String(raw)
+    .toUpperCase()
+    .trim()
+    .split('.')[0]            // drop broker suffix after a dot
+    .replace(/[\s/_-]+/g, ''); // drop slashes, spaces, dashes, underscores
+};
+
+// Common instruments offered as autocomplete suggestions (free text still allowed).
+const COMMON_PAIRS = [
+  'EURUSD', 'GBPUSD', 'USDJPY', 'USDCHF', 'USDCAD', 'AUDUSD', 'NZDUSD',
+  'EURGBP', 'EURJPY', 'GBPJPY', 'EURCHF', 'AUDJPY', 'CADJPY', 'CHFJPY',
+  'EURAUD', 'EURCAD', 'GBPAUD', 'GBPCAD', 'AUDCAD', 'AUDNZD', 'NZDJPY',
+  'XAUUSD', 'XAGUSD', 'BTCUSD', 'ETHUSD', 'US30', 'NAS100', 'SPX500',
+];
+
+// ---------- period helpers (dashboard filter) ----------
+const PERIODS = [
+  { v: '7d',  l: '7D'  },
+  { v: '30d', l: '30D' },
+  { v: 'mtd', l: 'Mes' },
+  { v: 'ytd', l: 'YTD' },
+  { v: 'all', l: 'Todo' },
+];
+const periodCutoff = (period) => {
+  const now = new Date();
+  if (period === '7d')  return new Date(now.getTime() - 7  * 86400000);
+  if (period === '30d') return new Date(now.getTime() - 30 * 86400000);
+  if (period === 'mtd') return new Date(now.getFullYear(), now.getMonth(), 1);
+  if (period === 'ytd') return new Date(now.getFullYear(), 0, 1);
+  return null; // 'all'
+};
+const filterByPeriod = (trades, period) => {
+  const cut = periodCutoff(period);
+  if (!cut) return trades;
+  return trades.filter(t => t.closeDate && new Date(t.closeDate) >= cut);
+};
+
 // ---------- DB mappers (camelCase ↔ snake_case) ----------
 const toDB = (trade, userId) => ({
   id: trade.id,
@@ -176,6 +218,7 @@ export default function TradingJournal() {
 
   // ---- Auth listener ----
   useEffect(() => {
+    if (!supabaseConfigured) { setLoading(false); return; }
     supabase.auth.getSession().then(({ data: { session } }) => {
       setUser(session?.user ?? null);
       if (!session?.user) setLoading(false);
@@ -327,6 +370,28 @@ export default function TradingJournal() {
     }
   };
 
+  // One-time cleanup: re-normalize pair symbols on already-saved trades so the same
+  // instrument never splits into two by typo (e.g. "EUR/USD" + "EURUSD"). Returns the
+  // number of trades fixed (or -1 on error) so the caller can toast accordingly.
+  const normalizePairs = async () => {
+    const dirty = data.trades.filter(t => normalizePair(t.pair) !== t.pair);
+    if (!dirty.length) { showToast('Todos los pares ya están normalizados', 'info'); return 0; }
+    const fixed = dirty.map(t => ({ ...t, pair: normalizePair(t.pair) }));
+    const backup = data.trades;
+    setData(prev => ({
+      ...prev,
+      trades: prev.trades.map(t => fixed.find(f => f.id === t.id) || t),
+    }));
+    const { error } = await supabase.from('trades').upsert(fixed.map(t => toDB(t, user.id)));
+    if (error) {
+      setData(prev => ({ ...prev, trades: backup }));
+      showToast('Error al normalizar pares', 'error');
+      return -1;
+    }
+    showToast(`${dirty.length} par${dirty.length === 1 ? '' : 'es'} normalizado${dirty.length === 1 ? '' : 's'}`, 'success');
+    return dirty.length;
+  };
+
   const handleLogout = async () => {
     await supabase.auth.signOut();
   };
@@ -336,6 +401,7 @@ export default function TradingJournal() {
     setTimeout(() => setToast(null), 3200);
   };
 
+  if (!supabaseConfigured) return <SupabaseSetupNotice />;
   if (!user) return <AuthGate onAuth={setUser} />;
 
   return (
@@ -356,7 +422,7 @@ export default function TradingJournal() {
               {tab === 'trades' && <TradesList data={data} onDelete={deleteTrade} onUpdate={updateTrade} defaultTimezone={data.settings.defaultTimezone} />}
               {tab === 'add' && <AddTab onAdd={addTrades} defaultTimezone={data.settings.defaultTimezone} />}
               {tab === 'calendar' && <CalendarView data={data} />}
-              {tab === 'settings' && <Settings data={data} onUpdate={updateSettings} onClear={clearAll} />}
+              {tab === 'settings' && <Settings data={data} onUpdate={updateSettings} onClear={clearAll} onNormalizePairs={normalizePairs} />}
             </>
           )}
         </main>
@@ -487,22 +553,35 @@ function computeMetrics(trades, settings) {
   const avgLoss = losses.length ? -grossLoss / losses.length : 0;
   const expectancy = sorted.length ? totalPnl / sorted.length : 0;
   const expectancyPct = sorted.length ? totalPct / sorted.length : 0;
+  // Risk:Reward — average win vs average loss (in %). >1 means wins outsize losses.
+  const rr = avgLossPct !== 0 ? avgWinPct / Math.abs(avgLossPct) : (avgWinPct > 0 ? Infinity : 0);
 
-  // Cumulative % curve (replaces the old equity-in-dollars curve)
-  let acc = 0;
+  // Cumulative % curve + running drawdown (underwater) on the same pass.
+  let acc = 0, peak = 0, maxDd = 0;
   const equity = sorted.map(t => {
     const p = pctOf(t);
     acc += p;
-    return { date: t.closeDate, pnl: Number(t.pnl) || 0, pct: p, cumPct: acc, pair: t.pair, accountValue: tradeAccountValue(t) };
+    if (acc > peak) peak = acc;
+    const dd = peak - acc;          // distance below the running peak (>= 0)
+    if (dd > maxDd) maxDd = dd;
+    return {
+      date: t.closeDate, pnl: Number(t.pnl) || 0, pct: p,
+      cumPct: acc, peak, under: -dd, // `under` is negative for the underwater chart
+      pair: t.pair, accountValue: tradeAccountValue(t),
+    };
   });
 
-  // Drawdown on cumulative % curve
-  let peak = 0, maxDd = 0;
-  equity.forEach(p => {
-    if (p.cumPct > peak) peak = p.cumPct;
-    const dd = peak - p.cumPct;
-    if (dd > maxDd) maxDd = dd;
-  });
+  // by direction (long vs short)
+  const dirStat = (arr) => {
+    const pnl = arr.reduce((s, t) => s + (Number(t.pnl) || 0), 0);
+    const pct = arr.reduce((s, t) => s + pctOf(t), 0);
+    const w = arr.filter(t => Number(t.pnl) > 0).length;
+    return { count: arr.length, pnl, pct, wins: w, winRate: arr.length ? (w / arr.length) * 100 : 0 };
+  };
+  const byDir = {
+    long:  dirStat(sorted.filter(t => t.type === 'buy')),
+    short: dirStat(sorted.filter(t => t.type === 'sell')),
+  };
 
   // by day
   const byDay = {};
@@ -564,8 +643,9 @@ function computeMetrics(trades, settings) {
     grossProfit, grossLoss, grossProfitPct, grossLossPct,
     profitFactor,
     avgWin, avgLoss, avgWinPct, avgLossPct,
-    expectancy, expectancyPct,
+    expectancy, expectancyPct, rr,
     maxDd,
+    byDir,
     equity, byDay, monthly, pairs,
     todayPnl, todayPct, monthPnl, monthPct,
     streak, best, worst,
@@ -574,15 +654,48 @@ function computeMetrics(trades, settings) {
 
 // ---------- Dashboard ----------
 function Dashboard({ data }) {
-  const m = useMemo(() => computeMetrics(data.trades, data.settings), [data]);
+  const [period, setPeriod] = useState('all');
   const cur = data.settings.currency;
+  const filtered = useMemo(() => filterByPeriod(data.trades, period), [data.trades, period]);
+  const m = useMemo(() => computeMetrics(filtered, data.settings), [filtered, data.settings]);
 
   if (!data.trades.length) {
     return <EmptyState message="Aún no hay operaciones cargadas. Arrancá agregando la primera." />;
   }
 
+  const periodSelector = (
+    <div className="flex items-center gap-1.5 flex-wrap">
+      {PERIODS.map(p => (
+        <button
+          key={p.v}
+          onClick={() => setPeriod(p.v)}
+          className="px-3 py-1.5 rounded-md text-xs font-medium transition-colors"
+          style={{
+            background: period === p.v ? 'var(--accent)' : 'var(--surface-2)',
+            color: period === p.v ? '#0a0a0c' : 'var(--text-dim)',
+            border: '1px solid var(--border)',
+          }}
+        >
+          {p.l}
+        </button>
+      ))}
+    </div>
+  );
+
   return (
     <div className="space-y-5">
+      {/* Period filter */}
+      <div className="flex items-center justify-between gap-3 flex-wrap">
+        <div className="text-xs uppercase tracking-wider" style={{ color: 'var(--text-dim)', letterSpacing: '0.1em' }}>
+          Período · {m.total} operaci{m.total === 1 ? 'ón' : 'ones'}
+        </div>
+        {periodSelector}
+      </div>
+
+      {!filtered.length ? (
+        <EmptyState message="No hay operaciones en este período. Cambiá el filtro de arriba." />
+      ) : (
+      <div className="space-y-5">
       {/* Top KPIs - % primary, $ secondary */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
         <KpiPctDual
@@ -636,6 +749,28 @@ function Dashboard({ data }) {
             </AreaChart>
           </ResponsiveContainer>
         </div>
+        {/* Underwater (drawdown) strip */}
+        <div className="mt-2">
+          <div className="text-[10px] uppercase tracking-wider mb-1" style={{ color: 'var(--text-faint)', letterSpacing: '0.1em' }}>
+            Drawdown · máx {m.maxDd.toFixed(2)}%
+          </div>
+          <div className="h-16">
+            <ResponsiveContainer>
+              <AreaChart data={m.equity.map((p, i) => ({ ...p, i }))} margin={{ top: 2, right: 8, left: -10, bottom: 0 }}>
+                <defs>
+                  <linearGradient id="dd" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="var(--loss)" stopOpacity={0} />
+                    <stop offset="100%" stopColor="var(--loss)" stopOpacity={0.4} />
+                  </linearGradient>
+                </defs>
+                <XAxis dataKey="i" hide />
+                <YAxis hide domain={['dataMin', 0]} />
+                <Tooltip content={<DrawdownTip />} />
+                <Area type="monotone" dataKey="under" stroke="var(--loss)" strokeWidth={1.5} fill="url(#dd)" />
+              </AreaChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
       </Panel>
 
       {/* Secondary KPIs */}
@@ -646,6 +781,13 @@ function Dashboard({ data }) {
         <MiniKpi label="Expectancy" value={fmtPct(m.expectancyPct)} tone={m.expectancyPct >= 0 ? 'pos' : 'neg'} />
         <MiniKpi label="Drawdown máx" value={m.maxDd.toFixed(2) + '%'} tone="neg" />
         <MiniKpi label="Racha" value={m.streak === 0 ? '—' : (m.streak > 0 ? `+${m.streak}` : `${m.streak}`)} tone={m.streak > 0 ? 'pos' : m.streak < 0 ? 'neg' : 'neutral'} />
+      </div>
+
+      {/* Risk metrics (A) */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <MiniKpi label="Riesgo : Beneficio" value={isFinite(m.rr) ? m.rr.toFixed(2) + ' R' : '∞'} tone={m.rr >= 1 ? 'pos' : 'neg'} />
+        <MiniKpi label="Ganancia promedio" value={fmtPct(m.avgWinPct)} tone="pos" />
+        <MiniKpi label="Pérdida promedio" value={fmtPct(m.avgLossPct)} tone="neg" />
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
@@ -705,13 +847,48 @@ function Dashboard({ data }) {
         </Panel>
       </div>
 
+      {/* Long vs Short (C) */}
+      <Panel title="Long vs Short" subtitle="Rendimiento por dirección">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <DirCard label="Long · Compras" stat={m.byDir.long} cur={cur} icon={ArrowUpRight} />
+          <DirCard label="Short · Ventas" stat={m.byDir.short} cur={cur} icon={ArrowDownRight} />
+        </div>
+      </Panel>
+
       {/* Best / Worst */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
         {m.best && <BestWorstCard trade={m.best} type="best" cur={cur} />}
         {m.worst && <BestWorstCard trade={m.worst} type="worst" cur={cur} />}
       </div>
 
-      <TimeAnalysis trades={data.trades} cur={cur} />
+      <TimeAnalysis trades={filtered} cur={cur} />
+      </div>
+      )}
+    </div>
+  );
+}
+
+function DirCard({ label, stat, cur, icon: Icon }) {
+  const tone = stat.pct > 0 ? 'var(--profit)' : stat.pct < 0 ? 'var(--loss)' : 'var(--text)';
+  return (
+    <div className="rounded-xl p-4" style={{ background: 'var(--surface-2)', border: '1px solid var(--border)' }}>
+      <div className="flex items-center justify-between mb-2">
+        <span className="text-xs uppercase tracking-wider" style={{ color: 'var(--text-dim)', letterSpacing: '0.1em' }}>{label}</span>
+        {Icon && <Icon size={14} style={{ color: tone }} />}
+      </div>
+      {stat.count === 0 ? (
+        <div className="font-mono text-sm" style={{ color: 'var(--text-faint)' }}>Sin operaciones</div>
+      ) : (
+        <>
+          <div className="flex items-baseline gap-2 flex-wrap">
+            <span className="font-mono text-2xl font-semibold leading-none" style={{ color: tone }}>{fmtPct(stat.pct)}</span>
+            <span className="font-mono text-sm" style={{ color: 'var(--text-faint)' }}>{fmtMoney(stat.pnl, cur)}</span>
+          </div>
+          <div className="text-xs mt-2 font-mono" style={{ color: 'var(--text-dim)' }}>
+            {stat.count} ops · {stat.winRate.toFixed(0)}% win rate
+          </div>
+        </>
+      )}
     </div>
   );
 }
@@ -755,6 +932,16 @@ function EquityTip({ active, payload, cur }) {
         Este trade: {fmtPct(p.pct)} ({fmtMoney(p.pnl, cur)})
       </div>
       <div style={{ color: 'var(--text-dim)' }}>{fmtDate(p.date)} · {p.pair}</div>
+    </div>
+  );
+}
+function DrawdownTip({ active, payload }) {
+  if (!active || !payload?.length) return null;
+  const p = payload[0].payload;
+  return (
+    <div className="glass rounded-lg px-3 py-2 text-xs font-mono">
+      <div style={{ color: 'var(--loss)' }}>Drawdown: {fmtPct(p.under)}</div>
+      <div style={{ color: 'var(--text-dim)' }}>{fmtDate(p.date)} · pico {fmtPct(p.peak)}</div>
     </div>
   );
 }
@@ -1005,7 +1192,7 @@ function EditRow({ trade, onSave, onCancel, defaultTimezone = 0, cur = 'USD' }) 
     onSave({
       openDate: tzLocalToUTC(f.openDate, f.tz),
       closeDate: tzLocalToUTC(f.closeDate, f.tz),
-      pair: f.pair.toUpperCase(),
+      pair: normalizePair(f.pair),
       type: f.type,
       lots: Number(f.lots),
       pnl: Number(f.pnl),
@@ -1138,7 +1325,7 @@ function ManualForm({ onAdd, defaultTimezone = 0 }) {
     onAdd([{
       openDate: tzLocalToUTC(f.openDate, tz),
       closeDate: tzLocalToUTC(f.closeDate, tz),
-      pair: f.pair.toUpperCase().trim(),
+      pair: normalizePair(f.pair),
       type: f.type,
       lots: Number(f.lots),
       pnl: Number(f.pnl),
@@ -1202,7 +1389,10 @@ function ManualForm({ onAdd, defaultTimezone = 0 }) {
           <input type="datetime-local" required value={f.closeDate} onChange={e => setF({ ...f, closeDate: e.target.value })} style={inputStyle} className="w-full px-3 py-2 rounded-md font-mono text-sm" />
         </Field>
         <Field label="Par">
-          <input type="text" required value={f.pair} onChange={e => setF({ ...f, pair: e.target.value })} placeholder="EURUSD" style={inputStyle} className="w-full px-3 py-2 rounded-md font-mono text-sm uppercase" />
+          <input type="text" required list="common-pairs" value={f.pair} onChange={e => setF({ ...f, pair: e.target.value })} placeholder="EURUSD, XAUUSD, BTCUSD..." style={inputStyle} className="w-full px-3 py-2 rounded-md font-mono text-sm uppercase" />
+          <datalist id="common-pairs">
+            {COMMON_PAIRS.map(p => <option key={p} value={p} />)}
+          </datalist>
         </Field>
         <Field label="Tipo">
           <select value={f.type} onChange={e => setF({ ...f, type: e.target.value })} style={inputStyle} className="w-full px-3 py-2 rounded-md text-sm">
@@ -1439,7 +1629,7 @@ function ExcelImporter({ onAdd, defaultTimezone = 0 }) {
       return {
         openDate:     tzLocalToUTC(r._openLocal,  tz),
         closeDate:    tzLocalToUTC(r._closeLocal, tz),
-        pair:         r.pair.toUpperCase().trim(),
+        pair:         normalizePair(r.pair),
         type:         r.type === 'sell' ? 'sell' : 'buy',
         lots:         Number(r.lots) || 0,
         pnl:          Number(r.pnl)  || 0,
@@ -2081,8 +2271,12 @@ function CalendarView({ data }) {
 }
 
 // ---------- Settings ----------
-function Settings({ data, onUpdate, onClear }) {
+function Settings({ data, onUpdate, onClear, onNormalizePairs }) {
   const [tz, setTz] = useState(data.settings.defaultTimezone ?? 0);
+  const dirtyPairs = useMemo(
+    () => data.trades.filter(t => normalizePair(t.pair) !== t.pair).length,
+    [data.trades]
+  );
 
   const exportJson = () => {
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
@@ -2193,6 +2387,55 @@ function Settings({ data, onUpdate, onClear }) {
           El Excel exportado conserva el TZ y valor de cuenta de cada operación, así que podés editarlo en una hoja de cálculo y reimportarlo sin perder esa información.
         </div>
       </Panel>
+
+      <Panel
+        title="Normalizar pares"
+        subtitle="Unifica el formato de los símbolos para que el mismo instrumento no se divida en dos por typo (ej. EUR/USD + EURUSD, o EURUSD.r)."
+      >
+        {dirtyPairs > 0 ? (
+          <div className="flex flex-col sm:flex-row sm:items-center gap-3 mt-1">
+            <button
+              onClick={onNormalizePairs}
+              className="flex items-center justify-center gap-2 px-4 py-2 rounded-md text-sm font-medium self-start"
+              style={{ background: 'var(--accent)', color: '#0a0a0c' }}
+            >
+              <Save size={14} /> Normalizar {dirtyPairs} par{dirtyPairs === 1 ? '' : 'es'}
+            </button>
+            <span className="text-xs" style={{ color: 'var(--text-dim)' }}>
+              {dirtyPairs} operaci{dirtyPairs === 1 ? 'ón tiene' : 'ones tienen'} un par con formato no estándar.
+            </span>
+          </div>
+        ) : (
+          <div className="flex items-center gap-2 text-sm mt-1" style={{ color: 'var(--profit)' }}>
+            <CheckCircle2 size={15} /> Todos los pares ya están normalizados.
+          </div>
+        )}
+      </Panel>
+    </div>
+  );
+}
+
+// ---------- Setup notice (missing Supabase env) ----------
+function SupabaseSetupNotice() {
+  return (
+    <div className="min-h-screen w-full flex items-center justify-center p-6" style={styles.app}>
+      <style>{GLOBAL_CSS}</style>
+      <div className="glass-panel rounded-xl p-8 max-w-lg w-full" style={{ borderStyle: 'dashed' }}>
+        <div className="flex items-center gap-2 mb-3">
+          <AlertCircle size={18} style={{ color: 'var(--accent)' }} />
+          <span className="font-display text-lg" style={{ color: 'var(--text)' }}>Falta configurar Supabase</span>
+        </div>
+        <p className="text-sm mb-3" style={{ color: 'var(--text-dim)', lineHeight: 1.6 }}>
+          Creá un archivo <span className="font-mono" style={{ color: 'var(--text)' }}>.env.local</span> en la raíz del proyecto con tus credenciales:
+        </p>
+        <pre className="rounded-md p-3 text-xs font-mono overflow-x-auto" style={{ background: 'var(--bg)', border: '1px solid var(--border)', color: 'var(--text)' }}>
+{`VITE_SUPABASE_URL=https://TU-PROYECTO.supabase.co
+VITE_SUPABASE_ANON_KEY=TU-ANON-KEY`}
+        </pre>
+        <p className="text-xs mt-3" style={{ color: 'var(--text-faint)', lineHeight: 1.6 }}>
+          Las sacás de tu proyecto en Supabase → Settings → API. Después reiniciá el servidor de desarrollo (Vite lee las variables al arrancar).
+        </p>
+      </div>
     </div>
   );
 }
